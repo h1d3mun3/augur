@@ -10,7 +10,7 @@
 set -euo pipefail
 
 # Pinned upstream commit augur-egress.patch is written against.
-PIN="197eea05a7b22da4c30c299b63fc93eddfaef893"
+PIN="3711fba6d1383bfb3be5d600ae17ea9cd3ffd31b"
 REPO="https://github.com/containers/gvisor-tap-vsock"
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

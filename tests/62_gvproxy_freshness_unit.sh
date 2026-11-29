@@ -538,7 +538,7 @@ eq "" "$golog" "runs nothing"
 section "patched packages come from the real augur-egress.patch"
 pkgs="$(PATCH="$REPO/gvproxy/augur-egress.patch" bash -c \
   "$(sed -n '/^patched_pkgs() {/,/^}/p' "$REPO/gvproxy/check-freshness.sh"); patched_pkgs" | tr '\n' ' ')"
-eq "./cmd/gvproxy ./pkg/services/dns ./pkg/services/forwarder ./pkg/tap ./pkg/types ./pkg/virtualnetwork " \
+eq "./cmd/gvproxy ./pkg/services/dns ./pkg/services/forwarder ./pkg/types ./pkg/virtualnetwork " \
   "$pkgs" "every directory with a patched .go file, test-only ones included"
 
 finish
