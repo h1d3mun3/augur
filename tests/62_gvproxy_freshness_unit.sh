@@ -38,7 +38,8 @@ g -C "$UP" commit --quiet -am 'change F'
 MAIN_CONFLICT="$(g -C "$UP" rev-parse HEAD)"
 
 g -C "$UP" checkout --quiet "$PIN"
-printf 'package tap\n\nfunc drop(buf []byte) bool { return false }\n' > "$UP/pkg/tap/switch.go"
+# Still mentions EthernetMinimumSize (TrimFront), but has no length comparison.
+printf 'package tap\n\nfunc drop(buf []byte) bool { return false }\n\nfunc gw(data View) { data.TrimFront(header.EthernetMinimumSize) }\n' > "$UP/pkg/tap/switch.go"
 g -C "$UP" commit --quiet -am 'drop the runt-frame guard'
 PIN_NOGUARD="$(g -C "$UP" rev-parse HEAD)"
 

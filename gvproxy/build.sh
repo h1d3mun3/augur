@@ -27,8 +27,9 @@ git -C "$WORK/gtv" checkout --quiet "$PIN"
 
 # The patch relies on upstream's own runt-frame drop in pkg/tap/switch.go (a guest frame
 # under 14 bytes would otherwise panic the rx goroutine and kill the VM's network), so a
-# pin that lacks it must not build.
-grep -qF 'EthernetMinimumSize' "$WORK/gtv/pkg/tap/switch.go" ||
+# pin that lacks it must not build. Match the length comparison, not the bare identifier:
+# upstream also uses EthernetMinimumSize in an unrelated TrimFront call.
+grep -qE 'len\(buf\)[[:space:]]*<[[:space:]]*header\.EthernetMinimumSize' "$WORK/gtv/pkg/tap/switch.go" ||
   { echo "gvproxy/build.sh: pinned upstream has no runt-frame guard in pkg/tap/switch.go; refusing to build." >&2; exit 1; }
 
 echo "[gvproxy] applying augur-egress.patch..."

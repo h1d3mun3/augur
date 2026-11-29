@@ -398,7 +398,9 @@ rx_guard_state() {
     dir="$WORK/pinsrc"
     if ! fetch_tree "$dir" "$PIN" 2>/dev/null; then echo unknown; return 0; fi
   fi
-  if grep -qF 'EthernetMinimumSize' "$dir/pkg/tap/switch.go" 2>/dev/null; then echo present
+  # The length comparison, not the bare identifier (upstream also uses the identifier in an
+  # unrelated TrimFront call); same pattern as build.sh.
+  if grep -qE 'len\(buf\)[[:space:]]*<[[:space:]]*header\.EthernetMinimumSize' "$dir/pkg/tap/switch.go" 2>/dev/null; then echo present
   else echo missing
   fi
 }
