@@ -82,7 +82,7 @@ index c9041a82..886c4d4e 100644
  	if InDebugMode() {
  		g.Go(func() error {
 diff --git a/pkg/services/dns/dns.go b/pkg/services/dns/dns.go
-index a326ec94..79eabcd8 100644
+index 57365094..2634b5a5 100644
 --- a/pkg/services/dns/dns.go
 +++ b/pkg/services/dns/dns.go
 @@ -38,6 +38,7 @@ type dnsHandler struct {
@@ -93,7 +93,7 @@ index a326ec94..79eabcd8 100644
  }
  
  func (h *dnsHandler) handle(w dns.ResponseWriter, r *dns.Msg, responseMessageSize int) {
-@@ -152,6 +153,24 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
+@@ -169,6 +170,24 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
  			return
  		}
  
@@ -118,7 +118,7 @@ index a326ec94..79eabcd8 100644
  		resolver := h.upstream
  		switch q.Qtype {
  		case dns.TypeA, dns.TypeAAAA:
-@@ -328,20 +347,26 @@ type Server struct {
+@@ -345,20 +364,26 @@ type Server struct {
  	handler *dnsHandler
  }
  
@@ -415,7 +415,7 @@ index 00000000..0e9194fd
 +	}
 +}
 diff --git a/pkg/services/dns/dns_test.go b/pkg/services/dns/dns_test.go
-index edc29f42..59e2cac3 100644
+index 703ecfd1..355ce449 100644
 --- a/pkg/services/dns/dns_test.go
 +++ b/pkg/services/dns/dns_test.go
 @@ -27,7 +27,7 @@ var _ = ginkgo.Describe("dns add test", func() {
@@ -472,7 +472,16 @@ index edc29f42..59e2cac3 100644
  		gomega.Expect(newErr).ToNot(gomega.HaveOccurred())
  		m := new(dns.Msg)
  		m.SetQuestion("example.org.", qtype)
-@@ -821,7 +821,7 @@ func startDNSServer(upstream upstreamResolver) (string, func(), error) {
+@@ -774,7 +774,7 @@ var _ = ginkgo.Describe("name without records of the requested type", func() {
+ 	notFound := &net.DNSError{Err: "no such host", Name: "example.org.", IsNotFound: true}
+ 
+ 	query := func(upstream upstreamResolver, qtype uint16) *dns.Msg {
+-		server, err := NewWithUpstreamResolver(nil, nil, []types.Zone{}, upstream)
++		server, err := NewWithUpstreamResolver(nil, nil, []types.Zone{}, upstream, nil)
+ 		gomega.Expect(err).ToNot(gomega.HaveOccurred())
+ 		m := new(dns.Msg)
+ 		m.SetQuestion("example.org.", qtype)
+@@ -873,7 +873,7 @@ func startDNSServer(upstream upstreamResolver) (string, func(), error) {
  		return "", nil, err
  	}
  
@@ -638,25 +647,6 @@ index 6a1f548a..6333f53d 100644
  			return
  		}
  
-diff --git a/pkg/tap/switch.go b/pkg/tap/switch.go
-index 96eee3c6..e3d260d3 100644
---- a/pkg/tap/switch.go
-+++ b/pkg/tap/switch.go
-@@ -291,6 +291,14 @@ loop:
- }
- 
- func (e *Switch) rxBuf(_ context.Context, id int, buf []byte) {
-+	// augur: drop runt frames (shorter than an Ethernet header). A guest fully
-+	// controls each L2 frame it emits over its NIC, and the header.Ethernet
-+	// accessors slice fixed offsets (SourceAddress buf[6:12], Type buf[12:14])
-+	// with no length check, so a sub-14-byte frame would panic the un-recovered
-+	// rx goroutine and take down the whole datapath. Drop it instead.
-+	if len(buf) < header.EthernetMinimumSize {
-+		return
-+	}
- 	if e.debug {
- 		packet := gopacket.NewPacket(buf, layers.LayerTypeEthernet, gopacket.Default)
- 		log.Info(packet.String())
 diff --git a/pkg/types/configuration.go b/pkg/types/configuration.go
 index 4005e32f..4ad79a34 100644
 --- a/pkg/types/configuration.go

@@ -10,7 +10,7 @@
 set -euo pipefail
 
 # Pinned upstream commit augur-egress.patch is written against.
-PIN="197eea05a7b22da4c30c299b63fc93eddfaef893"
+PIN="3711fba6d1383bfb3be5d600ae17ea9cd3ffd31b"
 REPO="https://github.com/containers/gvisor-tap-vsock"
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,6 +24,13 @@ trap 'rm -rf "$WORK"' EXIT
 echo "[gvproxy] cloning $REPO @ ${PIN:0:12}..."
 git clone --quiet "$REPO" "$WORK/gtv"
 git -C "$WORK/gtv" checkout --quiet "$PIN"
+
+# The patch relies on upstream's own runt-frame drop in pkg/tap/switch.go (a guest frame
+# under 14 bytes would otherwise panic the rx goroutine and kill the VM's network), so a
+# pin that lacks it must not build. Match the length comparison, not the bare identifier:
+# upstream also uses EthernetMinimumSize in an unrelated TrimFront call.
+grep -qE 'len\(buf\)[[:space:]]*<[[:space:]]*header\.EthernetMinimumSize' "$WORK/gtv/pkg/tap/switch.go" ||
+  { echo "gvproxy/build.sh: pinned upstream has no runt-frame guard in pkg/tap/switch.go; refusing to build." >&2; exit 1; }
 
 echo "[gvproxy] applying augur-egress.patch..."
 git -C "$WORK/gtv" apply "$SRC/augur-egress.patch"

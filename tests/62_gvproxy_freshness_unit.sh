@@ -23,6 +23,8 @@ printf 'module example.invalid/gtv\n\ngo 1.22\n' > "$UP/go.mod"
 : > "$UP/vendor/modules.txt"
 printf 'package main\n\nfunc main() {}\n' > "$UP/cmd/gvproxy/main.go"
 printf 'package a\n\nfunc F() int {\n\treturn 1\n}\n' > "$UP/pkg/a/a.go"
+mkdir -p "$UP/pkg/tap"
+printf 'package tap\n\nfunc drop(buf []byte) bool { return len(buf) < header.EthernetMinimumSize }\n' > "$UP/pkg/tap/switch.go"
 g -C "$UP" add -A && g -C "$UP" commit --quiet -m pin
 PIN="$(g -C "$UP" rev-parse HEAD)"
 
@@ -34,6 +36,12 @@ g -C "$UP" checkout --quiet "$PIN"
 printf 'package a\n\nfunc F() int {\n\treturn 3\n}\n' > "$UP/pkg/a/a.go"
 g -C "$UP" commit --quiet -am 'change F'
 MAIN_CONFLICT="$(g -C "$UP" rev-parse HEAD)"
+
+g -C "$UP" checkout --quiet "$PIN"
+# Still mentions EthernetMinimumSize (TrimFront), but has no length comparison.
+printf 'package tap\n\nfunc drop(buf []byte) bool { return false }\n\nfunc gw(data View) { data.TrimFront(header.EthernetMinimumSize) }\n' > "$UP/pkg/tap/switch.go"
+g -C "$UP" commit --quiet -am 'drop the runt-frame guard'
+PIN_NOGUARD="$(g -C "$UP" rev-parse HEAD)"
 
 # --- scratch copy of the gvproxy dir: the real script, a build.sh and a patch for the fixture --
 GV="$T/gv"; mkdir -p "$GV"
@@ -534,11 +542,39 @@ run_check "$MAIN_OK" "$BIN" --bogus
 eq 2 "$rc" "exit 2"
 eq "" "$golog" "runs nothing"
 
-# --- package list derived from the real patch ------------------------------------------------------
+# --- runt-frame guard in the pinned tree ----------------------------------------------------------
+# The patch does not carry the guard; the pinned upstream tree must.
+section "pinned tree has the runt-frame guard: no extra finding"
+unset FAKE_GO_FAIL FAKE_GO_OUT
+run_check "$MAIN_OK" "$BIN"
+eq 0 "$rc" "exit 0"
+has "$out" "rx guard : present" "summary reports the guard present"
+hasnt "$body" "NO runt-frame guard" "no guard finding in the body"
+hasnt "$ghout" "runt-frame" "no guard title"
+
+section "pinned tree lacks the runt-frame guard: ACTION"
+printf 'PIN="%s"\nREPO="file://%s"\n' "$PIN_NOGUARD" "$UP" > "$GV/build.sh"
+run_check "$MAIN_OK" "$BIN"
+eq 1 "$rc" "exit 1"
+has "$out" "SEVERITY: ACTION" "severity ACTION"
+has "$out" "rx guard : missing" "summary reports the guard missing"
+has "$ghout" "severity=ACTION" "workflow severity ACTION"
+has "$ghout" "title=gvproxy: pinned tree lost the runt-frame guard (action required)" "the guard title"
+has "$body" "has **NO runt-frame guard** (\`EthernetMinimumSize\`)" "body names the missing guard"
+has "$body" "take down the VM's network datapath" "body says why it matters"
+
+section "pin at upstream main lacks the runt-frame guard: ACTION"
+run_check "$PIN_NOGUARD" "$BIN"
+eq 1 "$rc" "exit 1"
+has "$out" "rx guard : missing" "the main tree is the pinned tree"
+has "$ghout" "title=gvproxy: pinned tree lost the runt-frame guard (action required)" "the guard title"
+printf 'PIN="%s"\nREPO="file://%s"\n' "$PIN" "$UP" > "$GV/build.sh"
+
+# --- package list derived from the real patch------------------------------------------------------
 section "patched packages come from the real augur-egress.patch"
 pkgs="$(PATCH="$REPO/gvproxy/augur-egress.patch" bash -c \
   "$(sed -n '/^patched_pkgs() {/,/^}/p' "$REPO/gvproxy/check-freshness.sh"); patched_pkgs" | tr '\n' ' ')"
-eq "./cmd/gvproxy ./pkg/services/dns ./pkg/services/forwarder ./pkg/tap ./pkg/types ./pkg/virtualnetwork " \
+eq "./cmd/gvproxy ./pkg/services/dns ./pkg/services/forwarder ./pkg/types ./pkg/virtualnetwork " \
   "$pkgs" "every directory with a patched .go file, test-only ones included"
 
 finish

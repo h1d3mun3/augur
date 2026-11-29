@@ -28,7 +28,8 @@
 #
 #   ACTION   patch no longer applies cleanly to main, or applies
 #            but the patched tree fails go vet / go test where
-#            unpatched main passes                               (exit 1)
+#            unpatched main passes, or the pinned tree lacks
+#            the runt-frame guard in pkg/tap/switch.go           (exit 1)
 #   REVIEW   security/code/dependency change in the shipped tree (exit 1)
 #   NOISE    behind, but nothing that reaches the shipped binary (exit 0)
 #   CURRENT  pin is at upstream main, and the patch neither
@@ -383,6 +384,28 @@ done
 # Does the augur patch still apply to current main? (highest-priority signal)
 PATCH_STATE="$(patch_tree "$WORK/main" "$MAIN_SHA")"
 
+# The pinned tree must carry upstream's runt-frame guard in pkg/tap/switch.go. The augur
+# patch does not add it (upstream has the same check), so nothing else would notice a
+# re-pin to a commit without it: a guest frame under 14 bytes would then panic the
+# unrecovered rx goroutine and take down the VM's whole network datapath. At upstream
+# main the pin is the tree already fetched above. Prints present, missing or unknown
+# (the pin could not be fetched).
+rx_guard_state() {
+  local dir="$WORK/main"
+  if [ "$AT_MAIN" = 1 ]; then
+    if [ "$PATCH_STATE" = unknown ]; then echo unknown; return 0; fi
+  else
+    dir="$WORK/pinsrc"
+    if ! fetch_tree "$dir" "$PIN" 2>/dev/null; then echo unknown; return 0; fi
+  fi
+  # The length comparison, not the bare identifier (upstream also uses the identifier in an
+  # unrelated TrimFront call); same pattern as build.sh.
+  if grep -qE 'len\(buf\)[[:space:]]*<[[:space:]]*header\.EthernetMinimumSize' "$dir/pkg/tap/switch.go" 2>/dev/null; then echo present
+  else echo missing
+  fi
+}
+RX_GUARD="$(rx_guard_state)"
+
 # Does the patched main still type-check and pass its tests? Only meaningful once the
 # patch applied; see patched_tests(). TESTS_LOG is the go output the excerpt is cut from,
 # TESTS_NOTE says why the result is unavailable. Upstream main that could not be fetched
@@ -469,6 +492,8 @@ if [ "$PATCH_STATE" = "conflict" ]; then
   SEV="ACTION"; TITLE="gvproxy: patch no longer applies to upstream main (action required)"
 elif [ "$TESTS_STATE" = "fail-vet" ] || [ "$TESTS_STATE" = "fail-test" ]; then
   SEV="ACTION"; TITLE="gvproxy: patch applies but the patched tree fails go vet/test (action required)"
+elif [ "$RX_GUARD" = "missing" ]; then
+  SEV="ACTION"; TITLE="gvproxy: pinned tree lost the runt-frame guard (action required)"
 elif [ "$AT_MAIN" = 1 ]; then
   SEV="CURRENT"; TITLE=""
 elif [ "$relevant" -gt 0 ]; then
@@ -512,6 +537,10 @@ esac
     clean)    echo "- \`augur-egress.patch\` **applies cleanly** to main" ;;
     conflict) echo "- \`augur-egress.patch\` **NO LONGER APPLIES** to main — $REBASE" ;;
     *)        echo "- patch apply-check could not run (clone failed)" ;;
+  esac
+  case "$RX_GUARD" in
+    missing) echo "- the pinned tree's \`pkg/tap/switch.go\` has **NO runt-frame guard** (\`EthernetMinimumSize\`); the patch does not carry it, so a sub-14-byte guest frame would panic the rx goroutine and take down the VM's network datapath — pin a commit that has the guard, or add it to the patch" ;;
+    unknown) echo "- the runt-frame guard in the pinned tree could not be checked (clone failed)" ;;
   esac
   case "$TESTS_STATE" in
     pass)        echo "- the patched tree passes \`go vet\` (darwin/arm64) and \`go test\`" ;;
@@ -602,6 +631,7 @@ else
   echo "  main   : $SHORT_MAIN ($MAIN_DATE)   [$AHEAD ahead]"
   echo "  patch  : $PATCH_STATE"
   echo "  tests  : $TESTS_STATE$TESTS_WHY"
+  echo "  rx guard : $RX_GUARD"
   echo "  graph  : $GRAPH_STATE"
   if [ "$GRAPH_STATE" = "ok" ]; then
     echo "  shipped modules changed : $(printf '%s' "$graph_diff" | grep -c . || true)   build settings changed : $(printf '%s' "$settings_diff" | grep -c . || true)   other bumps : $(printf '%s' "$other_bumps" | grep -c . || true)"
