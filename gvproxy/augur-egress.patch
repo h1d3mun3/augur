@@ -1,5 +1,5 @@
 diff --git a/cmd/gvproxy/config.go b/cmd/gvproxy/config.go
-index 9413b173..f7f88ec1 100644
+index 190c2b4a..c4d63693 100644
 --- a/cmd/gvproxy/config.go
 +++ b/cmd/gvproxy/config.go
 @@ -12,6 +12,7 @@ import (
@@ -20,7 +20,7 @@ index 9413b173..f7f88ec1 100644
  }
  
  type GvproxyConfig struct {
-@@ -144,6 +148,9 @@ func GvproxyArgParse(flagSet *flag.FlagSet, args *GvproxyArgs, argv []string) (*
+@@ -143,6 +147,9 @@ func GvproxyArgParse(flagSet *flag.FlagSet, args *GvproxyArgs, argv []string) (*
  	flagSet.BoolVar(&args.ec2MetadataAccess, "ec2-metadata-access", false, "Permits access to EC2 Metadata Service and Amazon Time Sync Service")
  	flagSet.StringVar(&args.notificationSocket, "notification", "", "Socket to be used to send network-ready notifications")
  	flagSet.StringVar(&args.apiTokenFile, "api-token-file", "", "Path to file where API token will be read from (needs 0600 permissions on macOS and Linux)")
@@ -30,7 +30,7 @@ index 9413b173..f7f88ec1 100644
  	if err := flagSet.Parse(argv); err != nil {
  		return nil, err
  	}
-@@ -280,6 +287,25 @@ func GvproxyConfigure(config *GvproxyConfig, args *GvproxyArgs, version string)
+@@ -279,6 +286,25 @@ func GvproxyConfigure(config *GvproxyConfig, args *GvproxyArgs, version string)
  	if args.vfkitSocket != "" {
  		config.Interfaces.Vfkit = args.vfkitSocket
  	}
@@ -82,10 +82,10 @@ index c9041a82..886c4d4e 100644
  	if InDebugMode() {
  		g.Go(func() error {
 diff --git a/pkg/services/dns/dns.go b/pkg/services/dns/dns.go
-index 57365094..2634b5a5 100644
+index 3b003eb6..1b5be493 100644
 --- a/pkg/services/dns/dns.go
 +++ b/pkg/services/dns/dns.go
-@@ -38,6 +38,7 @@ type dnsHandler struct {
+@@ -35,6 +35,7 @@ type dnsHandler struct {
  	// forwarded query so that changes to the host's DNS servers are followed.
  	nameservers func() []string
  	client      *dns.Client
@@ -93,7 +93,7 @@ index 57365094..2634b5a5 100644
  }
  
  func (h *dnsHandler) handle(w dns.ResponseWriter, r *dns.Msg, responseMessageSize int) {
-@@ -169,6 +170,24 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
+@@ -166,6 +167,24 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
  			return
  		}
  
@@ -118,7 +118,7 @@ index 57365094..2634b5a5 100644
  		resolver := h.upstream
  		switch q.Qtype {
  		case dns.TypeA, dns.TypeAAAA:
-@@ -345,20 +364,26 @@ type Server struct {
+@@ -342,20 +361,26 @@ type Server struct {
  	handler *dnsHandler
  }
  
@@ -672,7 +672,7 @@ index 4005e32f..4ad79a34 100644
  
  type Protocol string
 diff --git a/pkg/virtualnetwork/services.go b/pkg/virtualnetwork/services.go
-index 3ed9a996..470ecaed 100644
+index b02c7e47..a0c7cfde 100644
 --- a/pkg/virtualnetwork/services.go
 +++ b/pkg/virtualnetwork/services.go
 @@ -26,12 +26,18 @@ func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap
@@ -697,9 +697,9 @@ index 3ed9a996..470ecaed 100644
 +		s.SetTransportProtocolHandler(icmp.ProtocolNumber4, icmpForwarder.HandlePacket)
 +	}
  
- 	dnsMux, err := dnsServer(configuration, s)
+ 	portsForwarder, err := createPortsForwarder(configuration, s)
  	if err != nil {
-@@ -77,7 +83,7 @@ func dnsServer(configuration *types.Configuration, s *stack.Stack) (http.Handler
+@@ -78,7 +84,7 @@ func createDNSServer(configuration *types.Configuration, s *stack.Stack) (*dns.S
  		return nil, err
  	}
  
