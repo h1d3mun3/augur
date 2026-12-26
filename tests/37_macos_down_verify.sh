@@ -24,8 +24,8 @@
 # print success; and the stop must be recorded either way (an assertion on exit status alone proves
 # nothing — this path returns 0 in both cases, on purpose).
 #
-# cmd_destroy_macos deliberately has NO such re-check: its `"$VM_CLI" delete` carries no `|| true`,
-# `augur-vm delete` refuses a running VM, and `set -e` therefore aborts it before its success line.
+# destroy_vm_macos (behind cmd_destroy_macos) deliberately has NO such re-check: it checks the status of
+# its `"$VM_CLI" delete`, `augur-vm delete` refuses a running VM, and it returns before its success line.
 # The last section pins that difference, so "make destroy tolerant of a failed delete" cannot quietly
 # bring into `destroy` the false success `down`'s re-check exists to prevent.
 HERE="$(cd "$(dirname "$0")" && pwd)"; REPO="$(cd "$HERE/.." && pwd)"
@@ -266,8 +266,8 @@ else fail "down --macos: skipped the egress teardown when no VM exists" "log: $(
 
 section "Tier 1 — destroy --macos fails CLOSED instead (why it needs no re-check)"
 
-# Run under `set -e` in a subshell, the way the dispatch tail runs it — this test file disables
-# errexit for assert-and-continue, and errexit is exactly the mechanism being asserted.
+# Run under `set -e` in a subshell, the way the dispatch tail runs it (this test file disables errexit
+# for assert-and-continue).
 run_destroy() { : > "$LOG"; : > "$VMLOG"; dout="$( set -e; cmd_destroy_macos 2>&1 )"; drc=$?; }
 
 _vm_exists=0; _delete_rc=1                # `augur-vm delete` refuses a running VM (ValidationError)
@@ -275,7 +275,7 @@ run_destroy
 if grep -qx "delete ${VM}" "$VMLOG"; then ok "destroy --macos: the delete is attempted"
 else fail "destroy --macos: no 'delete ${VM}' recorded" "vm log: $(cat "$VMLOG")"; fi
 hasnt "$dout" "has been removed" "destroy --macos: does NOT claim removal when the delete failed"
-if [[ "$drc" -ne 0 ]]; then ok "destroy --macos: exits non-zero when the delete failed (no '|| true' on it)"
+if [[ "$drc" -ne 0 ]]; then ok "destroy --macos: exits non-zero when the delete failed (its status is checked)"
 else fail "destroy --macos: exited 0 after a failed delete" "the VM is still there and still running"; fi
 
 _delete_rc=0                              # positive control: the whole path must still work
@@ -326,7 +326,7 @@ _vm_exists=0
 section "Tier 1 — source guards: the re-check is wired where behaviour cannot see it"
 
 down_body="$(awk '/^cmd_down_macos\(\)/{f=1} f{print} f&&/^}/{exit}' "$AUGUR")"
-destroy_body="$(awk '/^cmd_destroy_macos\(\)/{f=1} f{print} f&&/^}/{exit}' "$AUGUR")"
+destroy_body="$(awk '/^destroy_vm_macos\(\)/{f=1} f{print} f&&/^}/{exit}' "$AUGUR")"
 
 # The re-check must come AFTER the stop. Before it, it would report the state the stop was about to
 # change and the warning would fire on every teardown.
@@ -337,10 +337,10 @@ then ok "down --macos re-checks AFTER the stop (stop@$s_at < recheck@$r_at)"
 else fail "down --macos does not re-check after the stop" "stop@${s_at:-none} recheck@${r_at:-none}"; fi
 # Reuse, not a second liveness helper to drift from macos_vm_running/`augur status --macos`.
 hasnt "$down_body" 'run.pid" ]]' "the re-check does not read the VM pidfile itself"
-# The delete's bare exit status IS destroy's re-check. Guard it explicitly: `|| true` here would put
-# the false success straight back, in the one function where it also loses the backend's own message.
-if grep -q '"\$VM_CLI" delete "\$project_vm"$' <<<"$destroy_body"
-then ok "destroy --macos leaves its delete unguarded (a refusal aborts before the success line)"
-else fail "destroy --macos guarded or reshaped its delete" "$(printf '%s\n' "$destroy_body" | grep 'delete')"; fi
+# The delete's exit status IS destroy's re-check. errexit is off where this runs, so a bare call or
+# `|| true` would put the false success straight back.
+if grep -q 'if ! "\$VM_CLI" delete "\$project_vm"; then$' <<<"$destroy_body"
+then ok "destroy --macos checks the status of its delete (a refusal returns before the success line)"
+else fail "destroy --macos ignores or reshaped its delete" "$(printf '%s\n' "$destroy_body" | grep 'delete')"; fi
 
 finish

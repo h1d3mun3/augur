@@ -56,11 +56,15 @@ refused "--swift <version>" build --swift
 refused "--swift <version>" build --swift ""
 refused "--swift <version>" up --swift --gui
 
-section "Tier 1 — install-cert and destroy take at most one argument"
+section "Tier 1 — install-cert takes at most one argument; destroy checks each of its names"
 refused "Usage: augur install-cert" install-cert c.crt extra
 refused "Usage: augur install-cert" install-cert --macos c.crt extra
-refused "Usage: augur destroy" destroy a b
-refused "Usage: augur destroy" destroy --macos a b
+refused "'a' is not an augur-managed container name." destroy a b
+refused "'b' is not an augur-managed container name." destroy augur-app-0123456789ab-swift-latest b
+refused "'a' is not an augur-managed macOS VM name." destroy --macos a b
+refused "'' is not an augur-managed container name." destroy ""
+refused "'' is not an augur-managed macOS VM name." destroy --macos ""
+refused "Put --macos right after the command: augur destroy --macos" destroy "$vm" "$vm" --macos
 run_augur install-cert
 has "$out" "Usage: augur install-cert <cert.crt>" "augur install-cert: own missing-argument error still fires"
 
@@ -109,6 +113,7 @@ notrefused help x
 eq 0 "$rc" "augur help x: extra words after help are still ignored"
 notrefused install-cert --macos c.crt
 notrefused destroy --macos "$vm"
+notrefused destroy --macos "$vm" "$vm"
 notrefused build --macos --ipsw X --xcode-xip Y   # its own parser (fails on Linux at require_vz)
 # An unknown command is still reported as one, not as a stray argument.
 run_augur bogus extra

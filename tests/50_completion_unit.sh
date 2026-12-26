@@ -82,8 +82,18 @@ eq $'--macos\n--manual-setup' "$(complete_words augur build --ma)" "option: '--m
 eq "--macos" "$(complete_words augur destroy --mac)" "option: '--mac' completes --macos"
 eq $'augur-c1-0011aabbccdd-swift-latest\naugur-c2-eeff22334455-swift-6-0' "$(complete_words augur destroy '')" \
   "destroy: offers the container names"
+eq "augur-c2-eeff22334455-swift-6-0" "$(complete_words augur destroy augur-c1-0011aabbccdd-swift-latest '')" \
+  "destroy: after one name, offers the others only"
+eq "" "$(complete_words augur destroy augur-c1-0011aabbccdd-swift-latest augur-c2-eeff22334455-swift-6-0 '')" \
+  "destroy: offers nothing once every name is used"
+eq "augur-c1-0011aabbccdd-swift-latest" "$(complete_words augur destroy augur-c1-0011aabbccdd-swift-latest)" \
+  "destroy: the word being completed does not exclude itself"
+# The cursor on an earlier word: a name after it counts as used too.
+out="$( COMP_WORDS=(augur destroy '' augur-c1-0011aabbccdd-swift-latest); COMP_CWORD=2; COMPREPLY=(); _augur; printf '%s\n' ${COMPREPLY[@]+"${COMPREPLY[@]}"} )"
+eq "augur-c2-eeff22334455-swift-6-0" "$out" "destroy: a name after the cursor is not offered again"
 eq "augur-c2-eeff22334455-swift-6-0" "$(complete_words augur destroy augur-c2)" "destroy: filters names by the typed prefix"
 eq "augur-macos-m-0123456789ab" "$(complete_words augur destroy --macos '')" "destroy --macos: offers the VM names instead"
+eq "" "$(complete_words augur destroy --macos augur-macos-m-0123456789ab '')" "destroy --macos: a VM name already given is not offered again"
 eq "" "$(complete_words augur up '')" "up: offers no names"
 eq "" "$(complete_words augur up --swift '')" "--swift: offers nothing (free-form value)"
 
