@@ -100,7 +100,7 @@ WORKSPACE_DIR="$(pwd)"
 SWIFT_VERSION="${SWIFT_VERSION:-}"
 MACOS_MODE=false
 MACOS_GUI=false
-# Set only by `augur destroy <name>` (see adopt_target_name): the slug/hash parsed out of the
+# Set only by `augur destroy <name>...` (see adopt_target_name): the slug/hash parsed out of the
 # named container/VM, which workspace_slug/workspace_path_hash then return instead of deriving
 # them from the current directory.
 TARGET_SLUG=""
@@ -427,12 +427,76 @@ adopt_target_name() {
     re="$(target_name_re "$kind")"
     if [[ ! "$name" =~ $re ]]; then
         error "'${name}' is not an augur-managed $([[ "$kind" == macos ]] && echo "macOS VM" || echo container) name."
-        echo -e "  List them with: ${BOLD}augur list$([[ "$kind" == macos ]] && echo " --macos")${RESET}" >&2
         return 1
     fi
     TARGET_SLUG="${BASH_REMATCH[1]}"
     TARGET_HASH="${BASH_REMATCH[2]}"
     CONTAINER_NAME="$name"
+}
+
+# The argument check of `destroy`, for both modes ($1 is "container" or "macos", then the names given
+# on the command line). Every name is checked before the caller touches anything, so one mistyped name
+# means nothing is removed. An empty name is refused like any other bad one, never read as "this
+# directory": it is what an unset variable in the operator's shell expands to.
+destroy_check_names() {
+    local kind="$1" name bad=false; shift
+    for name in "$@"; do
+        ( adopt_target_name "$kind" "$name" ) || bad=true
+    done
+    $bad || return 0
+    error "Nothing was removed. List the names with: ${BOLD}augur list$([[ "$kind" == macos ]] && echo " --macos")${RESET}"
+    exit 1
+}
+
+# INT/TERM traps of one `destroy` target, which runs in its own subshell (see destroy_each). They end
+# the target at its next step even when the command that was running took the signal itself and exited
+# with an ordinary status, or when its failure is ignored with `|| true`.
+destroy_trap_signals() { trap 'exit 130' INT; trap 'exit 143' TERM; }
+
+# The loop of `destroy`, for both modes: run the per-target function $2 once per distinct name, or
+# once for this directory's container/VM when no name is given. $1 is "container" or "macos"; the
+# names must have passed destroy_check_names.
+# - One at a time, each in a subshell, so neither the adopted name nor an `exit` reaches the next one.
+# - A target that fails does not stop the others; the failed ones are named at the end, with exit 1.
+# - An interrupt ends the loop: the names not reached are printed and the exit status is the
+#   signal's (130 for Ctrl-C). It is noticed two ways, and both are needed: this shell's own traps
+#   see a signal the target's subshell never got or finished in spite of, and a status of 128 or
+#   more is a target that a signal ended without this shell receiving one.
+# `|| rc=$?` turns errexit off inside the subshell, whatever is set in there, so a per-target function
+# must check every step that can fail and return non-zero itself.
+destroy_each() {
+    local kind="$1" target_fn="$2" name label uniq="" failed="" rc stop=0; shift 2
+    for name in "$@"; do
+        [[ " $uniq " == *" $name "* ]] || uniq+=" $name"
+    done
+    # Unquoted to split into words: a checked name has no space or glob character in it.
+    # shellcheck disable=SC2086
+    set -- $uniq
+    (( $# > 0 )) || set -- ""
+    trap 'stop=130' INT; trap 'stop=143' TERM
+    while (( $# > 0 )); do
+        name="$1"; shift
+        label="$name"
+        [[ -n "$label" ]] || label="this directory's $([[ "$kind" == macos ]] && echo "macOS VM" || echo container)"
+        rc=0
+        (
+            destroy_trap_signals
+            if [[ -n "$name" ]]; then adopt_target_name "$kind" "$name" || exit 1; fi
+            "$target_fn"
+        ) || rc=$?
+        if (( stop == 0 && rc >= 128 )); then stop=$rc; fi
+        if (( rc != 0 && rc < 128 )); then failed+="${failed:+, }${label}"; fi
+        if (( stop != 0 )); then
+            if (( rc >= 128 )); then error "Interrupted while removing ${label}; it may be only partly removed."
+            else error "Interrupted."; fi
+            if (( $# > 0 )); then error "Not processed: $*"; fi
+            break
+        fi
+    done
+    trap - INT TERM
+    if [[ -n "$failed" ]]; then error "Could not remove: ${failed}"; fi
+    if (( stop != 0 )); then exit "$stop"; fi
+    if [[ -n "$failed" ]]; then exit 1; fi
 }
 
 # In-container mount/workdir, suffixed with the project slug so each project gets
@@ -3604,18 +3668,31 @@ cmd_down() {
     stop_proxy
 }
 
-# Fully remove this project's container and its egress network — the counterpart to `down`'s
-# keep-it behavior (mirrors `augur destroy --macos`). Use it to reclaim disk, or to force a
-# from-scratch container (e.g. after a suspected guest compromise, or to pick up a rebuilt image).
+# Fully remove a project's container and its egress network — the counterpart to `down`'s keep-it
+# behavior (mirrors `augur destroy --macos`). Use it to reclaim disk, or to force a from-scratch
+# container (e.g. after a suspected guest compromise, or to pick up a rebuilt image).
+# With names (as shown by `augur list`), remove those containers instead of this directory's.
 cmd_destroy() {
-    if (( $# > 1 )); then error "Usage: augur destroy [<container-name>]"; exit 1; fi
-    # With a name (as shown by `augur list`), remove that container instead of this directory's.
-    if [[ -n "${1:-}" ]]; then adopt_target_name container "$1" || exit 1; fi
+    destroy_check_names container "$@"
     require_engine
+    destroy_each container destroy_container "$@"
+}
+
+# One target of `destroy`: the container the current CONTAINER_NAME / workspace_slug /
+# workspace_path_hash point at. Called by destroy_each, so errexit is off in here.
+destroy_container() {
+    local out
     if container_exists; then
         info "Stopping and removing container '${CONTAINER_NAME}'..."
-        engine_rm_force "$CONTAINER_NAME" &>/dev/null
+        # Stop at a failed delete: the container may still be running, and its fingerprint, history
+        # and egress must stay in place for a retry.
+        if ! out="$(engine_rm_force "$CONTAINER_NAME" 2>&1)"; then
+            error "Container '${CONTAINER_NAME}' was not removed: ${out:-container delete failed without a message}"
+            return 1
+        fi
         success "Container '${CONTAINER_NAME}' has been removed."
+    elif [[ -n "$TARGET_SLUG" ]]; then
+        warn "No container found with the name ${CONTAINER_NAME}."
     else
         warn "No container found for this directory (${CONTAINER_NAME})."
     fi
@@ -6122,36 +6199,51 @@ cmd_down_macos() {
     fi
 }
 
+# The macOS peer of cmd_destroy: no name means this directory's VM, otherwise the named ones (as shown
+# by `augur list --macos`).
 cmd_destroy_macos() {
-    if (( $# > 1 )); then error "Usage: augur destroy --macos [<vm-name>]"; exit 1; fi
-    # With a name (as shown by `augur list --macos`), remove that VM instead of this directory's.
-    if [[ -n "${1:-}" ]]; then adopt_target_name macos "$1" || exit 1; fi
+    destroy_check_names macos "$@"
     require_vz
+    destroy_each macos destroy_vm_macos "$@"
+}
+
+# One target of `destroy --macos`: the VM macos_project_vm points at. Called by destroy_each, so
+# errexit is off in here.
+destroy_vm_macos() {
     local project_vm
     project_vm="$(macos_project_vm)"
     macos_poweroff_before_teardown "$project_vm"
+    # The in-guest poweroff sets INT/TERM traps of its own and clears them when it is done.
+    destroy_trap_signals
     stop_gvproxy
     stop_proxy
-    rm -f "$(macos_boot_record_file)"
-    macos_remove_old_records
+    rm -f "$(macos_boot_record_file)" || return 1
+    macos_remove_old_records || return 1
     if ! macos_vm_exists "$project_vm"; then
-        warn "No VM found for this directory (${project_vm})."
+        if [[ -n "$TARGET_SLUG" ]]; then warn "No VM found with the name ${project_vm}."
+        else warn "No VM found for this directory (${project_vm})."; fi
         return 0
     fi
     info "Stopping and removing VM '${project_vm}'..."
     "$VM_CLI" stop "$project_vm" 2>/dev/null || true
-    # No `|| true` on the delete, and that is what makes this path need no re-check of its own
+    # The delete's status is checked, and that is what makes this path need no re-check of its own
     # (cmd_down_macos's, above, is not redundant here — it is unreachable). `augur-vm delete`
     # validates that the VM is NOT running and refuses otherwise, so a stop that failed above turns
-    # into a hard, visible failure right here: the message reaches the terminal (no 2>/dev/null) and
-    # `set -e` aborts before the "has been removed" success below. Adding `|| true` to this line
-    # would produce exactly what cmd_down_macos's re-check guards against — a false success over a
-    # live VM whose egress datapath is already gone — so if this ever needs to tolerate a delete
-    # failure, it needs a `macos_vm_running` re-check first, not a swallowed exit status.
-    "$VM_CLI" delete "$project_vm"
+    # into a visible failure right here: its message reaches the terminal (no 2>/dev/null) and the
+    # `return 1` comes before the "has been removed" success below. Ignoring the status (`|| true`,
+    # or a bare call: errexit is off) would produce exactly what cmd_down_macos's re-check guards
+    # against — a false success over a live VM whose egress datapath is already gone — so if this
+    # ever needs to tolerate a delete failure, it needs a `macos_vm_running` re-check first.
+    if ! "$VM_CLI" delete "$project_vm"; then
+        error "VM '${project_vm}' was not removed."
+        return 1
+    fi
     # Drop the pinned SSH host key so the next clone (which will have a new key) is
     # not rejected against this project's fixed 127.0.0.1:<fwd-port> egress target.
-    rm -f "$(vm_known_hosts_file "$project_vm")"
+    if ! rm -f "$(vm_known_hosts_file "$project_vm")"; then
+        error "VM '${project_vm}' was removed, but its pinned SSH host key was not."
+        return 1
+    fi
     success "VM '${project_vm}' has been removed."
 }
 
@@ -7640,7 +7732,7 @@ cmd_help() {
     echo -e "    augur ${CYAN}setup-token${RESET}                Get a Claude token in the guest, save it on the host"
     echo -e "    augur ${CYAN}install-cert${RESET} <cert.crt>    Trust a custom CA (PEM X.509) in the guest"
     echo -e "    augur ${CYAN}down${RESET}                       Stop the container (kept for a fast restart)"
-    echo -e "    augur ${CYAN}destroy${RESET} [name]              Stop and remove the container entirely (name: from augur list)"
+    echo -e "    augur ${CYAN}destroy${RESET} [name ...]          Stop and remove the container, or the named ones (from augur list)"
     echo -e "    augur ${CYAN}status${RESET}                     Check status and toolchain"
     echo -e "    augur ${CYAN}list${RESET}                       List all augur containers and their state"
     echo -e "    augur ${CYAN}build${RESET}   [--swift VERSION]  Build the container image"
@@ -7656,7 +7748,7 @@ cmd_help() {
     echo -e "    augur ${CYAN}setup-token${RESET} --macos                              Get a Claude token in a throwaway clone of the base VM, save it on the host"
     echo -e "    augur ${CYAN}install-cert${RESET} --macos <cert.crt>                   Trust a custom CA (PEM X.509) in the base VM"
     echo -e "    augur ${CYAN}down${RESET}    --macos                                   Stop the VM (keep the clone)"
-    echo -e "    augur ${CYAN}destroy${RESET} --macos [name]                             Stop and remove the VM clone (name: from augur list --macos)"
+    echo -e "    augur ${CYAN}destroy${RESET} --macos [name ...]                         Stop and remove the VM clone, or the named ones (from augur list --macos)"
     echo -e "    augur ${CYAN}status${RESET}  --macos                                   Check VM status and toolchain"
     echo -e "    augur ${CYAN}list${RESET}    --macos                                   List all VMs and their state"
     echo -e "    augur ${CYAN}update${RESET}  --macos                                   Update Claude Code, gh and Homebrew formulae in the base VM"
@@ -7759,8 +7851,8 @@ if [[ "${AUGUR_SOURCE_ONLY:-0}" == "1" ]]; then return 0 2>/dev/null || true; fi
 # - `build` without --macos: the macOS base-VM build options mean --macos was left out.
 # - Any other leftover word, for a command that takes none.
 # Deliberately NOT checked: `build --macos` (cmd_build_macos parses its own options and refuses an
-# unknown one), the positional argument of `destroy` (cmd_destroy* refuse extras themselves; only a
-# misplaced global flag is refused here; `install-cert` takes zero or one, and its own missing-argument
+# unknown one), the names given to `destroy`, any number of them (destroy_check_names validates each;
+# only a misplaced global flag is refused here; `install-cert` takes zero or one, and its own missing-argument
 # check handles zero), `help` (extra words are harmless),
 # and an unknown command (the dispatch reports it).
 reject_extra_args() {

@@ -350,7 +350,7 @@ gate_before cmd_shell_macos prepare_macos_session
 # setup-token --macos never attaches to the project VM: it boots its own throwaway clone and helpers
 # (tests/52_macos_setup_token_unit.sh), so the project's helpers have nothing to gate there.
 hasnt "$(declare -f cmd_setup_token_macos)" "require_fresh_egress_helpers" "cmd_setup_token_macos is not gated by the project's helpers"
-for f in cmd_down cmd_destroy cmd_status cmd_list cmd_down_macos cmd_destroy_macos cmd_status_macos cmd_list_macos; do
+for f in cmd_down cmd_destroy destroy_each destroy_container cmd_status cmd_list cmd_down_macos cmd_destroy_macos destroy_vm_macos cmd_status_macos cmd_list_macos; do
   hasnt "$(declare -f "$f")" "require_fresh_egress_helpers" "$f is not gated"
 done
 
