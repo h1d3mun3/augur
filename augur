@@ -494,7 +494,7 @@ destroy_each() {
         fi
     done
     trap - INT TERM
-    if [[ -n "$failed" ]]; then error "Could not remove: ${failed}"; fi
+    if [[ -n "$failed" ]]; then error "Destroy did not complete for: ${failed}"; fi
     if (( stop != 0 )); then exit "$stop"; fi
     if [[ -n "$failed" ]]; then exit 1; fi
 }
@@ -6210,34 +6210,39 @@ cmd_destroy_macos() {
 # One target of `destroy --macos`: the VM macos_project_vm points at. Called by destroy_each, so
 # errexit is off in here.
 destroy_vm_macos() {
-    local project_vm
+    local project_vm deleted=false
     project_vm="$(macos_project_vm)"
     macos_poweroff_before_teardown "$project_vm"
     # The in-guest poweroff sets INT/TERM traps of its own and clears them when it is done.
     destroy_trap_signals
+    if macos_vm_exists "$project_vm"; then
+        info "Stopping and removing VM '${project_vm}'..."
+        "$VM_CLI" stop "$project_vm" 2>/dev/null || true
+        # `augur-vm delete` refuses a running VM, so a stop that failed above shows up here, with the
+        # delete's own message on the terminal, and no separate `macos_vm_running` check is needed.
+        # Its status must be checked explicitly: errexit is off, so a bare call or `|| true` would go
+        # on to tear down the egress of a VM that may still be running and report it as removed.
+        # Stop at a failed delete, before the teardown below: gvproxy, the proxy, the boot record and
+        # the pinned host key are what augur needs to reach that VM again or to retry.
+        if ! "$VM_CLI" delete "$project_vm"; then
+            error "VM '${project_vm}' was not removed."
+            return 1
+        fi
+        deleted=true
+    elif [[ -n "$TARGET_SLUG" ]]; then
+        warn "No VM found with the name ${project_vm}."
+    else
+        warn "No VM found for this directory (${project_vm})."
+    fi
+    # Also with no VM: a crashed or interrupted run can leave these behind.
     stop_gvproxy
     stop_proxy
-    rm -f "$(macos_boot_record_file)" || return 1
-    macos_remove_old_records || return 1
-    if ! macos_vm_exists "$project_vm"; then
-        if [[ -n "$TARGET_SLUG" ]]; then warn "No VM found with the name ${project_vm}."
-        else warn "No VM found for this directory (${project_vm})."; fi
-        return 0
-    fi
-    info "Stopping and removing VM '${project_vm}'..."
-    "$VM_CLI" stop "$project_vm" 2>/dev/null || true
-    # The delete's status is checked, and that is what makes this path need no re-check of its own
-    # (cmd_down_macos's, above, is not redundant here — it is unreachable). `augur-vm delete`
-    # validates that the VM is NOT running and refuses otherwise, so a stop that failed above turns
-    # into a visible failure right here: its message reaches the terminal (no 2>/dev/null) and the
-    # `return 1` comes before the "has been removed" success below. Ignoring the status (`|| true`,
-    # or a bare call: errexit is off) would produce exactly what cmd_down_macos's re-check guards
-    # against — a false success over a live VM whose egress datapath is already gone — so if this
-    # ever needs to tolerate a delete failure, it needs a `macos_vm_running` re-check first.
-    if ! "$VM_CLI" delete "$project_vm"; then
-        error "VM '${project_vm}' was not removed."
+    if ! rm -f "$(macos_boot_record_file)" || ! macos_remove_old_records; then
+        if $deleted; then error "VM '${project_vm}' was removed, but its boot record was not."
+        else error "The boot record of VM '${project_vm}' was not removed."; fi
         return 1
     fi
+    $deleted || return 0
     # Drop the pinned SSH host key so the next clone (which will have a new key) is
     # not rejected against this project's fixed 127.0.0.1:<fwd-port> egress target.
     if ! rm -f "$(vm_known_hosts_file "$project_vm")"; then

@@ -81,7 +81,8 @@ H=0123456789ab
 name_of() { if [[ "$mode" == macos ]]; then echo "augur-macos-$1-$H"; else echo "augur-$1-$H-swift-6-0"; fi; }
 state_of() {   # the host-side files the teardown of project $1 must remove
   if [[ "$mode" == macos ]]; then
-    printf '%s\n' "$AUG/proxy/$1-$H-macos.pid" "$AUG/proxy/$1-$H.gvproxy.pid" "$AUG/known_hosts/$(name_of "$1")"
+    printf '%s\n' "$AUG/proxy/$1-$H-macos.pid" "$AUG/proxy/$1-$H.gvproxy.pid" \
+                  "$AUG/proxy/$1-$H.boot-record" "$AUG/proxy/$1-$H.egress-mode" "$AUG/known_hosts/$(name_of "$1")"
   else
     printf '%s\n' "$AUG/container-state/$(name_of "$1").fingerprint" "$AUG/claude-carryover/$1-$H/history.jsonl" \
                   "$AUG/proxy/$1-$H-container.pid"
@@ -197,9 +198,8 @@ for mode in container macos; do
   removed_line app-c "$mode, middle one fails"
   has "$out" "'$B' was not removed" "$mode, middle one fails: says so"
   has "$out" "fake engine: refused delete $B" "$mode, middle one fails: shows the engine's own message"
-  eq "Could not remove: $B" "$(grep -o 'Could not remove: .*' <<<"$out")" "$mode, middle one fails: the summary names only that one"
-  if [[ "$mode" == container ]]; then kept app-b "$mode, middle one fails"
-  else [[ -e "$AUG/known_hosts/$B" ]] && ok "$mode, middle one fails: its pinned SSH host key is kept" || fail "$mode, middle one fails: its SSH host key was dropped"; fi
+  eq "Destroy did not complete for: $B" "$(grep -o 'Destroy did not complete for: .*' <<<"$out")" "$mode, middle one fails: the summary names only that one"
+  kept app-b "$mode, middle one fails"
 
   setup app-b
   echo "delete $B" > "$T/fail"
@@ -216,7 +216,7 @@ for mode in container macos; do
   run
   eq 1 "$rc" "$mode, no name, delete fails: exits 1"
   hasnt "$out" "has been removed" "$mode, no name, delete fails: no success line"
-  has "$out" "Could not remove: this directory's $kind" "$mode, no name, delete fails: the summary says which"
+  has "$out" "Destroy did not complete for: this directory's $kind" "$mode, no name, delete fails: the summary says which"
   rm -f "$T/fail"
   run
   eq 0 "$rc" "$mode, no name: exits 0"
@@ -258,13 +258,42 @@ for mode in container macos; do
   interrupted "SIGINT to the main process only" 130
   gone app-a "$mode, SIGINT to the main process only"
 
+  # The delete itself went through but the interrupt came before the rest of the teardown: what is left
+  # is cleaned by running destroy again with the same name, although the container/VM is gone.
+  setup app-a app-b app-c; echo "delete $A" > "$T/block"; echo 0 > "$T/on-int"
+  run_signal INT group "$A" "$B" "$C"
+  [[ -n "$(state_of app-a | while IFS= read -r f; do [[ -e "$f" ]] && echo "$f"; done)" ]] \
+    && ok "$mode, interrupt past the delete: leaves state behind (control)" || fail "$mode, interrupt past the delete: nothing left to clean, the re-run proves nothing"
+  rm -rf "$T/exists/$A" "$T/block"
+  run "$A"
+  eq 0 "$rc" "$mode, re-run after an interrupt past the delete: exits 0"
+  while IFS= read -r f; do
+    # The pinned host key stays: `up --macos` drops it when it makes a new clone.
+    [[ "$f" == */known_hosts/* ]] && continue
+    [[ ! -e "$f" ]] && ok "$mode, re-run after an interrupt past the delete: removed ${f#"$AUG"/}" || fail "$mode, re-run after an interrupt past the delete: ${f#"$AUG"/} still there"
+  done < <(state_of app-a)
+
   # After an earlier failure, the interrupt's report still names the failed one.
   setup app-a app-b app-c; echo "delete $A" > "$T/fail"; echo "delete $B" > "$T/block"
   run_signal INT group "$A" "$B" "$C"
   eq 130 "$rc" "$mode, a failure, then Ctrl-C: exits 130"
-  has "$out" "Could not remove: $A" "$mode, a failure, then Ctrl-C: still names the failed one"
+  has "$out" "Destroy did not complete for: $A" "$mode, a failure, then Ctrl-C: still names the failed one"
   has "$out" "Not processed: $C" "$mode, a failure, then Ctrl-C: names the one not reached"
   kept app-c "$mode, a failure, then Ctrl-C"
+done
+
+section "Tier 1 — macos: the VM is deleted, but a leftover file cannot be"
+# A directory in the file's place is what `rm -f` refuses, on any host and as any user.
+for leftover in "boot record:$AUG/proxy/app-a-$H.boot-record" "pinned SSH host key:$AUG/known_hosts/$A"; do
+  what="${leftover%%:*}"; f="${leftover#*:}"
+  setup app-a app-b; rm -f "$f"; mkdir -p "$f"
+  run "$A" "$B"
+  eq 1 "$rc" "macos, $what not removable: exits 1"
+  has "$out" "'$A' was removed, but its $what was not." "macos, $what not removable: says what is left"
+  hasnt "$out" "'$A' was not removed" "macos, $what not removable: does not claim the VM is still there"
+  no_removed_line app-a "macos, $what not removable"
+  has "$out" "Destroy did not complete for: $A" "macos, $what not removable: named in the summary"
+  gone app-b "macos, $what not removable"
 done
 
 section "Tier 1 — macos: an interrupt around the in-guest shutdown"
