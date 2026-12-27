@@ -602,12 +602,12 @@ has "$shell_body"  'return "$_rc"'      "carry-over: cmd_shell still returns the
 fn_body() { awk -v n="$1" '$0 ~ "^"n"\\(\\) \\{"{f=1} f{print} f&&/^}/{exit}' "$AUGUR"; }
 recreate_body="$(fn_body recreate_container)"
 down_body="$(awk '/^cmd_down\(\)/{f=1} f{print} f&&/^}/{exit}' "$AUGUR")"
-destroy_body="$(awk '/^cmd_destroy\(\)/{f=1} f{print} f&&/^}/{exit}' "$AUGUR")"
+destroy_body="$(awk '/^destroy_container\(\)/{f=1} f{print} f&&/^}/{exit}' "$AUGUR")"
 inval_body="$(awk '/^invalidate_persisted_container\(\)/{f=1} f{print} f&&/^}/{exit}' "$AUGUR")"
 has   "$recreate_body" 'restore_guest_history' "carry-over: the create path (recreate_container) restores"
 has   "$down_body"    'save_guest_history'    "carry-over: cmd_down snapshots before stopping"
-has   "$destroy_body" 'drop_guest_history'    "carry-over: cmd_destroy drops the snapshot"
-hasnt "$destroy_body" 'save_guest_history'    "carry-over: cmd_destroy never snapshots (destroy is the clean-guest button)"
+has   "$destroy_body" 'drop_guest_history'    "carry-over: destroy_container drops the snapshot"
+hasnt "$destroy_body" 'save_guest_history'    "carry-over: destroy_container never snapshots (destroy is the clean-guest button)"
 # build/update/install-cert all discard the writable layer through here, possibly while RUNNING.
 has   "$inval_body"   'save_guest_history'    "carry-over: build/update/install-cert snapshot before discarding the layer"
 

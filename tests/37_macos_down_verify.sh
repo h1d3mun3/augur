@@ -24,8 +24,9 @@
 # print success; and the stop must be recorded either way (an assertion on exit status alone proves
 # nothing — this path returns 0 in both cases, on purpose).
 #
-# cmd_destroy_macos deliberately has NO such re-check: its `"$VM_CLI" delete` carries no `|| true`,
-# `augur-vm delete` refuses a running VM, and `set -e` therefore aborts it before its success line.
+# destroy_vm_macos (behind cmd_destroy_macos) deliberately has NO such re-check: it checks the status of
+# its `"$VM_CLI" delete`, `augur-vm delete` refuses a running VM, and it returns before its success line
+# and before it stops gvproxy and the proxy, so the VM it could not delete stays reachable.
 # The last section pins that difference, so "make destroy tolerant of a failed delete" cannot quietly
 # bring into `destroy` the false success `down`'s re-check exists to prevent.
 HERE="$(cd "$(dirname "$0")" && pwd)"; REPO="$(cd "$HERE/.." && pwd)"
@@ -35,7 +36,7 @@ AUGUR="$REPO/augur"
 TMPD="$(mktemp -d)"
 trap 'rm -rf "$TMPD"' EXIT
 VMLOG="$TMPD/vmcli"     # every augur-vm invocation, so "the stop happened" is assertable
-LOG="$TMPD/calls"       # one anchor line per host-side teardown step
+LOG="$TMPD/calls"       # one anchor line per host-side teardown step, and per VM delete
 
 # BOOT-PROOFING (the technique tests/30_macos_vm.sh, 34, 35 and 36 use): point AUGUR_VM_BIN at a path
 # that cannot exist BEFORE sourcing, so the resolved $VM_CLI can never be a real augur-vm. The
@@ -81,7 +82,7 @@ macos_vm_running() { return $_vm_running; }
 # which is why the exit status of the stop can never be the signal being tested.
 vm_cli_rec() {
   printf '%s\n' "$*" >> "$VMLOG"
-  [[ "${1:-}" == delete ]] && return $_delete_rc
+  if [[ "${1:-}" == delete ]]; then echo "delete $2" >> "$LOG"; return $_delete_rc; fi
   return 0
 }
 VM_CLI=vm_cli_rec
@@ -266,8 +267,8 @@ else fail "down --macos: skipped the egress teardown when no VM exists" "log: $(
 
 section "Tier 1 — destroy --macos fails CLOSED instead (why it needs no re-check)"
 
-# Run under `set -e` in a subshell, the way the dispatch tail runs it — this test file disables
-# errexit for assert-and-continue, and errexit is exactly the mechanism being asserted.
+# Run under `set -e` in a subshell, the way the dispatch tail runs it (this test file disables errexit
+# for assert-and-continue).
 run_destroy() { : > "$LOG"; : > "$VMLOG"; dout="$( set -e; cmd_destroy_macos 2>&1 )"; drc=$?; }
 
 _vm_exists=0; _delete_rc=1                # `augur-vm delete` refuses a running VM (ValidationError)
@@ -275,15 +276,18 @@ run_destroy
 if grep -qx "delete ${VM}" "$VMLOG"; then ok "destroy --macos: the delete is attempted"
 else fail "destroy --macos: no 'delete ${VM}' recorded" "vm log: $(cat "$VMLOG")"; fi
 hasnt "$dout" "has been removed" "destroy --macos: does NOT claim removal when the delete failed"
-if [[ "$drc" -ne 0 ]]; then ok "destroy --macos: exits non-zero when the delete failed (no '|| true' on it)"
+if [[ "$drc" -ne 0 ]]; then ok "destroy --macos: exits non-zero when the delete failed (its status is checked)"
 else fail "destroy --macos: exited 0 after a failed delete" "the VM is still there and still running"; fi
+if logged stop_gvproxy || logged stop_proxy
+then fail "destroy --macos: tore the egress down although the delete failed" "log: $(cat "$LOG")"
+else ok "destroy --macos: a failed delete leaves gvproxy and the proxy running (the VM stays reachable)"; fi
 
 _delete_rc=0                              # positive control: the whole path must still work
 run_destroy
 has "$dout" "has been removed" "destroy --macos: reports removal when the delete succeeded"
 eq "0" "$drc" "destroy --macos: exits 0 when the delete succeeded"
 
-section "Tier 1 — destroy --macos: the guest is powered off from inside, before gvproxy goes"
+section "Tier 1 — destroy --macos: in-guest poweroff, then the delete, then gvproxy goes"
 
 _vm_exists=0; _vm_running=0; _gvproxy_up=0; _delete_rc=0
 run_destroy
@@ -294,6 +298,12 @@ g_at="$(grep -nx stop_gvproxy "$LOG" | head -n1 | cut -d: -f1)"
 if [[ -n "$p_at" && -n "$g_at" && "$p_at" -lt "$g_at" ]]
 then ok "destroy --macos: poweroff runs BEFORE stop_gvproxy (poweroff@$p_at < gvproxy@$g_at)"
 else fail "destroy --macos: poweroff not ordered before gvproxy teardown" "log: $(cat "$LOG")"; fi
+d_at="$(grep -nx "delete ${VM}" "$LOG" | head -n1 | cut -d: -f1)"
+if [[ -n "$d_at" && -n "$g_at" && "$d_at" -lt "$g_at" ]]
+then ok "destroy --macos: the VM is deleted BEFORE stop_gvproxy (delete@$d_at < gvproxy@$g_at)"
+else fail "destroy --macos: gvproxy torn down before the delete" "log: $(cat "$LOG")"; fi
+if logged stop_proxy; then ok "destroy --macos: a successful delete is followed by the proxy teardown"
+else fail "destroy --macos: the proxy is left running after the delete" "log: $(cat "$LOG")"; fi
 if grep -qx "stop ${VM}" "$VMLOG" && grep -qx "delete ${VM}" "$VMLOG"
 then ok "destroy --macos: still stops via 'augur-vm stop' and then deletes"
 else fail "destroy --macos: stop/delete not both recorded" "vm log: $(cat "$VMLOG")"; fi
@@ -326,7 +336,7 @@ _vm_exists=0
 section "Tier 1 — source guards: the re-check is wired where behaviour cannot see it"
 
 down_body="$(awk '/^cmd_down_macos\(\)/{f=1} f{print} f&&/^}/{exit}' "$AUGUR")"
-destroy_body="$(awk '/^cmd_destroy_macos\(\)/{f=1} f{print} f&&/^}/{exit}' "$AUGUR")"
+destroy_body="$(awk '/^destroy_vm_macos\(\)/{f=1} f{print} f&&/^}/{exit}' "$AUGUR")"
 
 # The re-check must come AFTER the stop. Before it, it would report the state the stop was about to
 # change and the warning would fire on every teardown.
@@ -337,10 +347,10 @@ then ok "down --macos re-checks AFTER the stop (stop@$s_at < recheck@$r_at)"
 else fail "down --macos does not re-check after the stop" "stop@${s_at:-none} recheck@${r_at:-none}"; fi
 # Reuse, not a second liveness helper to drift from macos_vm_running/`augur status --macos`.
 hasnt "$down_body" 'run.pid" ]]' "the re-check does not read the VM pidfile itself"
-# The delete's bare exit status IS destroy's re-check. Guard it explicitly: `|| true` here would put
-# the false success straight back, in the one function where it also loses the backend's own message.
-if grep -q '"\$VM_CLI" delete "\$project_vm"$' <<<"$destroy_body"
-then ok "destroy --macos leaves its delete unguarded (a refusal aborts before the success line)"
-else fail "destroy --macos guarded or reshaped its delete" "$(printf '%s\n' "$destroy_body" | grep 'delete')"; fi
+# The delete's exit status IS destroy's re-check. errexit is off where this runs, so a bare call or
+# `|| true` would put the false success straight back.
+if grep -q 'if ! "\$VM_CLI" delete "\$project_vm"; then$' <<<"$destroy_body"
+then ok "destroy --macos checks the status of its delete (a refusal returns before the success line)"
+else fail "destroy --macos ignores or reshaped its delete" "$(printf '%s\n' "$destroy_body" | grep 'delete')"; fi
 
 finish

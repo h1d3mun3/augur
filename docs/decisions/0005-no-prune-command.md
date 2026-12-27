@@ -95,14 +95,19 @@ disk reclamation, on either backend, is not.
   decision reuses.
 - README, "Disk cleanup" subsections under Container mode and macOS VM mode.
 
-## Addendum — `augur destroy <name>`
+## Addendum — `augur destroy <name>...`
 
-`augur destroy [--macos] <name>` removes a container/VM by the name `augur list` prints, from any
-directory. This does **not** reopen the `prune` decision, and the reasoning above is why:
+`augur destroy [--macos] <name>...` removes containers/VMs by the names `augur list` prints, from
+any directory. This does **not** reopen the `prune` decision, and the reasoning above is why:
 
-- It is not a disk-reclamation or bulk command. It is the existing per-project `destroy`, pointed
-  at a different project, and it is the same teardown — it does not forward to the underlying
-  tool.
+- It is not a disk-reclamation command. It is the existing per-project `destroy`, pointed at a
+  different project, and it is the same teardown — it does not forward to the underlying tool.
+- It takes several names (`augur destroy [--macos] <name>...`), and each one gets that same
+  per-project teardown, one after another. That is a shorter way to type N `destroy` commands, not
+  a sweep: the operator names every target, and augur never picks one by a rule ("stopped",
+  "unused", "all"). Choosing the targets is what makes a `prune` need the scoping rules and
+  confirmation this ADR declined to maintain; with explicit names there is nothing to choose, so
+  there is no confirmation prompt either. One invalid name means nothing is removed.
 - It meets the bar this ADR sets for a wrapper ("scoping, safety, or a materially better UX").
   The raw tools (`container delete`, `augur-vm delete`) remove only the container or VM bundle;
   `destroy` also stops that project's egress proxy/gvproxy, deletes its egress network, and drops
@@ -112,6 +117,6 @@ directory. This does **not** reopen the `prune` decision, and the reasoning abov
 - It is safe to expose: only names in augur's own naming scheme are accepted, so it cannot be
   aimed at another tool's container, and a name can never carry path components.
 
-What stays as written above: there is still no bulk `prune`, no builder/image reclamation
-command, and `~/.augur/claude-projects/<…>` (and `claude-agents`) are still not removed by
-`destroy`. Reclaiming disk beyond a named project's teardown remains the underlying tools' job.
+What stays as written above: there is still no `prune` and no `destroy --all`, no builder/image
+reclamation command, and `~/.augur/claude-projects/<…>` (and `claude-agents`) are still not removed
+by `destroy`. Reclaiming disk beyond the named projects' teardown remains the underlying tools' job.

@@ -2,7 +2,7 @@
 # ~/.bashrc by `bash install`.
 
 _augur() {
-    local cur prev cmd names macos=""
+    local cur prev cmd names name i macos="" used=" " left=""
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     cmd="${COMP_WORDS[1]:-}"
@@ -30,7 +30,14 @@ _augur() {
             [[ " ${COMP_WORDS[*]} " == *" --macos "* ]] && macos="--macos"
             # `augur __names` is the hidden, quiet, read-only list of this mode's container/VM names.
             names="$("${COMP_WORDS[0]}" __names $macos 2>/dev/null)"
-            COMPREPLY=( $(compgen -W "$names" -- "$cur") )
+            # `destroy` takes several names: offer only those not on the command line yet.
+            for (( i = 2; i < ${#COMP_WORDS[@]}; i++ )); do
+                (( i == COMP_CWORD )) || used+="${COMP_WORDS[i]} "
+            done
+            for name in $names; do
+                [[ "$used" == *" $name "* ]] || left+="$name "
+            done
+            COMPREPLY=( $(compgen -W "$left" -- "$cur") )
             ;;
     esac
     return 0

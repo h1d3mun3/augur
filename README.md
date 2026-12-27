@@ -269,7 +269,7 @@ augur claude --macos    # launch Claude Code  (starts VM if not running)
 augur shell --macos     # open a zsh shell    (starts VM if not running)
 augur setup-token --macos  # get a Claude subscription token (runs in a throwaway clone of the base VM, saves on the host)
 augur down --macos      # stop the VM (keeps the clone — next up is fast)
-augur destroy --macos   # stop and remove the project VM clone (or: augur destroy --macos <name>)
+augur destroy --macos   # stop and remove the project VM clone (or: augur destroy --macos <name>...)
 augur status --macos    # show VM status, toolchain, and auth info
 augur list --macos      # list all VMs and their state
 augur update --macos    # update Claude Code, gh and Homebrew formulae (+ custom provisioning) in the base VM (see below)
@@ -415,10 +415,14 @@ name, exactly as `augur list --macos` prints it (works from any directory):
 ```bash
 augur list --macos                 # every VM the store knows about, by name
 augur destroy --macos <name>       # stop it if running, remove it, and clean up its egress state
+augur destroy --macos <name> <name> ...   # several at once
 ```
 
-The container-mode equivalent is `augur list` then `augur destroy <name>`. Only names in
+The container-mode equivalent is `augur list` then `augur destroy <name>...`. Only names in
 augur's own naming scheme are accepted, so this can't be pointed at another tool's container.
+With several names, all of them are checked first and one invalid name means nothing is removed.
+They are then removed one at a time; if one fails, the rest are still processed, and the command
+lists the failed ones and exits 1. Ctrl-C stops before the next one. There is no confirmation prompt.
 `augur-vm delete <name>` still works too, but removes only the VM bundle, not the egress
 proxy/gvproxy state or pinned SSH host key that `destroy` also cleans up.
 
@@ -467,7 +471,7 @@ augur shell                     # open a bash shell (for debugging)
 augur setup-token               # get a Claude subscription token (runs in the guest, saves on the host)
 augur down                      # stop the container (kept for a fast, cache-preserving restart)
 augur destroy                   # stop and remove the container entirely (+ its egress network)
-augur destroy <name>            # same, for any container shown by `augur list` (run from anywhere)
+augur destroy <name>...         # same, for the containers named, as shown by `augur list` (run from anywhere)
 augur status                    # show status, toolchain, and auth info
 augur list                      # list all augur containers across projects, with state + address
 augur build [--swift VERSION]   # build the container image
@@ -512,7 +516,7 @@ container). `augur update`/`augur install-cert` rebuild the image, self-prune th
 generation (`container image prune`), and remove this project's container so the new image takes
 effect on the next `up` — other projects on the same image tag need their own `augur destroy &&
 augur up`. For anything beyond that — stopped containers from projects you're finished with, or
-reclaiming the shared builder's own resources — use `augur destroy` per project, or Apple
+reclaiming the shared builder's own resources — use `augur destroy <name>...`, or Apple
 Container's own commands directly. `augur list` shows every augur container across projects
 (filtered to the `augur-` prefix, unlike raw `container list`), so you can spot finished ones by
 their project slug first:

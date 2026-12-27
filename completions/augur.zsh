@@ -2,7 +2,7 @@
 # ~/.zshrc by `bash install`.
 
 _augur() {
-    local -a cmds names macos
+    local -a cmds names macos used
     local out
     cmds=(
         'up:Start the container / VM'
@@ -48,7 +48,10 @@ _augur() {
                 _message 'Apple Container service is not running (run: augur list)'
                 return
             fi
+            # `destroy` takes several names: offer only those not on the command line yet.
+            used=( $words[3,CURRENT-1] $words[CURRENT+1,-1] )
             names=( ${(f)out} )
+            names=( ${names:|used} )
             compadd -a names
             ;;
     esac

@@ -55,11 +55,11 @@ for bad in "postgres" "augur-nohash-swift-latest" "augur-app-ZZZZZZZZZZZZ-swift-
   hasnt "$trace" "delete"            "destroy '$bad': removes nothing"
 done
 
-# ── Scenario 3: too many arguments ─────────────────────────────────────────────
+# ── Scenario 3: a valid name plus an invalid one ───────────────────────────────
 rm -f "$AUGUR_TEST_SHIMLOG.trace"
 ( cd "$other" && bash "$AUGUR" destroy "$cname" extra ) >/dev/null 2>&1; rc=$?
-eq "1" "$rc" "destroy <name> <extra>: refused with exit 1"
-hasnt "$(cat "$AUGUR_TEST_SHIMLOG.trace" 2>/dev/null)" "delete" "destroy <name> <extra>: removes nothing"
+eq "1" "$rc" "destroy <name> <invalid>: refused with exit 1"
+hasnt "$(cat "$AUGUR_TEST_SHIMLOG.trace" 2>/dev/null)" "delete" "destroy <name> <invalid>: removes nothing"
 
 # ── Scenario 4: a name that no longer exists → notice, exit 0, state still cleaned ──
 rm -f "$AUGUR_TEST_SHIMLOG.trace"
