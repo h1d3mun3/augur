@@ -2581,10 +2581,9 @@ require_macos_egress_verified() {
 }
 
 # Fail closed on a socket path that cannot fit in sun_path. Without this, gvproxy's
-# --listen-vfkit bind fails with a bare "invalid argument" and augur reports only "gvproxy did
-# not create its socket in time" — an opaque failure whose real cause (a long $HOME or a
-# relocated AUGUR_PROXY_DIR) is invisible. Checked in BYTES: workspace_slug emits only
-# [a-z0-9-], but AUGUR_PROXY_DIR is operator-supplied and may be multi-byte.
+# --listen-vfkit bind fails with a bare "invalid argument" — an opaque failure whose real cause (a
+# long $HOME or a relocated AUGUR_PROXY_DIR) is invisible. Checked in BYTES: workspace_slug emits
+# only [a-z0-9-], but AUGUR_PROXY_DIR is operator-supplied and may be multi-byte.
 require_socket_path_fits() {
     local sock="$1" len
     len=$(printf '%s' "$sock" | LC_ALL=C wc -c | tr -d ' ')
@@ -2649,6 +2648,22 @@ macos_vm_gvproxy_fwd_port() {
     echo "${BASH_REMATCH[1]}"
 }
 
+# Say why the gvproxy just launched never created its socket. $1 = its name for the message, $2 = its
+# binary, $3 = its log. Stops nothing. The first log lines, not the last: a gvproxy that rejects a
+# flag names it on line 1 and then prints a long usage text, and any other startup error comes
+# within the first few lines too. Such a gvproxy is one older than this augur, which `install`
+# leaves in place with only a warning when it cannot build the new one.
+gvproxy_start_failed() {
+    error "${1} did not create its socket in time."
+    error "  gvproxy log: ${3}"
+    if [[ -s "$3" ]]; then
+        error "  ---- first gvproxy lines ----"
+        head -n 5 "$3" 2>/dev/null | LC_ALL=C cut -c1-300 | show_guest_lines || true
+    fi
+    error "If it reports an unknown flag (\"flag provided but not defined\"), ${2} is older than this augur."
+    error "Rebuild it: with Go installed, re-run ${BOLD}bash install${RESET}, then retry."
+}
+
 # Start gvproxy: creates the vfkit unixgram socket the VM attaches to, and routes
 # guest egress to augur-proxy's SOCKS5. Fail closed if the fork isn't installed.
 start_gvproxy() {
@@ -2705,7 +2720,11 @@ start_gvproxy() {
     disown
     local tries=30
     while ((tries-- > 0)); do [[ -S "$sock" ]] && return 0; sleep 0.1; done
-    error "gvproxy did not create its socket in time."
+    # No guest uses the gvproxy or the proxy stopped here: this runs only on the VM boot path, before
+    # `augur-vm run`.
+    gvproxy_start_failed "gvproxy" "$gvp" "$(gvproxy_log)"
+    stop_gvproxy
+    stop_proxy
     exit 1
 }
 
@@ -7245,7 +7264,7 @@ start_provision_gvproxy() {
     disown
     local tries=30
     while ((tries-- > 0)); do [[ -S "$sock" ]] && return 0; sleep 0.1; done
-    error "Build-provisioning gvproxy did not create its socket in time."
+    gvproxy_start_failed "Build-provisioning gvproxy" "$gvp" "$(provision_gvproxy_log)"
     exit 1
 }
 
