@@ -8,7 +8,7 @@ egress is forced through `augur-proxy`'s allowlist**.
 
 ## What the fork changes
 
-`augur-egress.patch` (pinned commit `1690ee14`) adds three flags to `gvproxy`:
+`augur-egress.patch` (pinned commit `1690ee14`) adds four flags to `gvproxy`:
 
 - `--socks-upstream host:port` — the TCP forwarder dials every guest connection
   through this SOCKS5 proxy (the host-side `augur-proxy`) by destination IP,
@@ -23,6 +23,12 @@ egress is forced through `augur-proxy`'s allowlist**.
   non-address record types are refused. Makes DNS-resolvable == connection-allowed,
   closing DNS-exfil. The matcher (`pkg/services/dns/dns_allowlist.go`) is a 1:1 port
   of `augur-proxy`'s Swift `Allowlist`.
+- `--local-ntp` — `gvproxy` itself answers NTP on the gateway address (UDP 123, inside the
+  virtual network) from the host's clock (`pkg/services/ntp`), and the gateway DNS server
+  answers `time.apple.com`, `time.asia.apple.com` and `time.euro.apple.com` with the
+  gateway's address, whatever the allowlist says (exact names; types other than A get an
+  empty answer). The guest's time service gets a reference with no UDP path out: no host
+  socket is opened, nothing is forwarded or asked upstream, and `--deny-direct` is unchanged.
 
 The hook is `pkg/services/forwarder/tcp.go` (the single point all guest TCP egress
 funnels through); the SOCKS5 client is dependency-free (`socks_client.go`).
