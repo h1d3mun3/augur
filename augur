@@ -2686,6 +2686,9 @@ start_gvproxy() {
     #   reach the VM (it has no host-routable IP behind gvproxy's user-space net).
     # --dns-allowlist: only resolve names in the same merged allowlist used for
     #   connections, so DNS-resolvable == connection-allowed (closes DNS-exfil).
+    # --local-ntp: gvproxy itself answers NTP on the gateway from the host's clock, and resolves
+    #   Apple's time server names to the gateway, so the guest's own time service has a reference
+    #   although --deny-direct leaves its UDP no way out.
     # AUGUR_DEBUG=1 makes gvproxy log every frame/DHCP/ARP event — needed to tell a
     # silent guest (no frames) apart from a wrong-IP guest (DHCP served, not .2).
     local gvp_debug=()
@@ -2695,6 +2698,7 @@ start_gvproxy() {
            --socks-upstream "127.0.0.1:${AUGUR_PROXY_SOCKS_PORT}" \
            --dns-allowlist "$(proxy_allowlist)" \
            --ssh-port "$AUGUR_SSH_FWD_PORT" \
+           --local-ntp \
            ${gvp_debug[@]+"${gvp_debug[@]}"} \
            --deny-direct &>"$(gvproxy_log)" &
     echo $! > "$pidfile"

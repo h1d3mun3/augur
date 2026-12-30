@@ -39,7 +39,7 @@ funnels through); the SOCKS5 client is dependency-free (`socks_client.go`).
 augur-gvproxy --listen-vfkit unixgram://<sock> \
               --socks-upstream 127.0.0.1:<augur-proxy-socks-port> \
               --dns-allowlist ~/.augur/proxy/<slug>-<path-hash>.allowlist \
-              --ssh-port <fwd-port> --deny-direct
+              --ssh-port <fwd-port> --local-ntp --deny-direct
 ```
 
 Every per-project name above is keyed on `<slug>-<path-hash>` — the project directory's

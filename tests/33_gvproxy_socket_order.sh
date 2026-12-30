@@ -18,6 +18,8 @@
 # a stale socket file left by a crashed gvproxy satisfies instantly. It just has to run only on
 # the path that actually starts a new gvproxy. Both directions are asserted for both functions
 # below, so neither moving an unlink above the check nor deleting one outright can pass.
+#
+# The recorded argv also pins the flags that keep guest UDP inside gvproxy.
 HERE="$(cd "$(dirname "$0")" && pwd)"; REPO="$(cd "$HERE/.." && pwd)"
 source "$HERE/lib.sh"
 AUGUR="$REPO/augur"
@@ -93,8 +95,11 @@ check_unlink_order() {
 # `up --macos` datapath.
 check_unlink_order "start_gvproxy" start_gvproxy \
   "$(gvproxy_socket)" "$(gvproxy_pidfile)"
+has " $(cat "$LAUNCHED") " " --deny-direct " "start_gvproxy: guest UDP and ICMP have no way out (--deny-direct)"
+has " $(cat "$LAUNCHED") " " --local-ntp " "start_gvproxy: gvproxy answers the guest's NTP itself (--local-ntp), alongside --deny-direct"
 # `build --macos` / `update --macos` provisioning datapath.
 check_unlink_order "start_provision_gvproxy" start_provision_gvproxy \
   "$(provision_gvproxy_socket)" "$(provision_gvproxy_pidfile)"
+has " $(cat "$LAUNCHED") " " --deny-direct " "start_provision_gvproxy: guest UDP and ICMP have no way out (--deny-direct)"
 
 finish
