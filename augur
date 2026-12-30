@@ -2581,10 +2581,9 @@ require_macos_egress_verified() {
 }
 
 # Fail closed on a socket path that cannot fit in sun_path. Without this, gvproxy's
-# --listen-vfkit bind fails with a bare "invalid argument" and augur reports only "gvproxy did
-# not create its socket in time" — an opaque failure whose real cause (a long $HOME or a
-# relocated AUGUR_PROXY_DIR) is invisible. Checked in BYTES: workspace_slug emits only
-# [a-z0-9-], but AUGUR_PROXY_DIR is operator-supplied and may be multi-byte.
+# --listen-vfkit bind fails with a bare "invalid argument" — an opaque failure whose real cause (a
+# long $HOME or a relocated AUGUR_PROXY_DIR) is invisible. Checked in BYTES: workspace_slug emits
+# only [a-z0-9-], but AUGUR_PROXY_DIR is operator-supplied and may be multi-byte.
 require_socket_path_fits() {
     local sock="$1" len
     len=$(printf '%s' "$sock" | LC_ALL=C wc -c | tr -d ' ')
@@ -2649,6 +2648,22 @@ macos_vm_gvproxy_fwd_port() {
     echo "${BASH_REMATCH[1]}"
 }
 
+# Say why the gvproxy just launched never created its socket. $1 = its name for the message, $2 = its
+# binary, $3 = its log. Stops nothing. The first log lines, not the last: a gvproxy that rejects a
+# flag names it on line 1 and then prints a long usage text, and any other startup error comes
+# within the first few lines too. Such a gvproxy is one older than this augur, which `install`
+# leaves in place with only a warning when it cannot build the new one.
+gvproxy_start_failed() {
+    error "${1} did not create its socket in time."
+    error "  gvproxy log: ${3}"
+    if [[ -s "$3" ]]; then
+        error "  ---- first gvproxy lines ----"
+        head -n 5 "$3" 2>/dev/null | LC_ALL=C cut -c1-300 | show_guest_lines || true
+    fi
+    error "If it reports an unknown flag (\"flag provided but not defined\"), ${2} is older than this augur."
+    error "Rebuild it: with Go installed, re-run ${BOLD}bash install${RESET}, then retry."
+}
+
 # Start gvproxy: creates the vfkit unixgram socket the VM attaches to, and routes
 # guest egress to augur-proxy's SOCKS5. Fail closed if the fork isn't installed.
 start_gvproxy() {
@@ -2686,6 +2701,9 @@ start_gvproxy() {
     #   reach the VM (it has no host-routable IP behind gvproxy's user-space net).
     # --dns-allowlist: only resolve names in the same merged allowlist used for
     #   connections, so DNS-resolvable == connection-allowed (closes DNS-exfil).
+    # --local-ntp: gvproxy itself answers NTP on the gateway from the host's clock, and resolves
+    #   Apple's time server names to the gateway, so the guest's own time service has a reference
+    #   although --deny-direct leaves its UDP no way out.
     # AUGUR_DEBUG=1 makes gvproxy log every frame/DHCP/ARP event — needed to tell a
     # silent guest (no frames) apart from a wrong-IP guest (DHCP served, not .2).
     local gvp_debug=()
@@ -2695,13 +2713,18 @@ start_gvproxy() {
            --socks-upstream "127.0.0.1:${AUGUR_PROXY_SOCKS_PORT}" \
            --dns-allowlist "$(proxy_allowlist)" \
            --ssh-port "$AUGUR_SSH_FWD_PORT" \
+           --local-ntp \
            ${gvp_debug[@]+"${gvp_debug[@]}"} \
            --deny-direct &>"$(gvproxy_log)" &
     echo $! > "$pidfile"
     disown
     local tries=30
     while ((tries-- > 0)); do [[ -S "$sock" ]] && return 0; sleep 0.1; done
-    error "gvproxy did not create its socket in time."
+    # No guest uses the gvproxy or the proxy stopped here: this runs only on the VM boot path, before
+    # `augur-vm run`.
+    gvproxy_start_failed "gvproxy" "$gvp" "$(gvproxy_log)"
+    stop_gvproxy
+    stop_proxy
     exit 1
 }
 
@@ -3431,8 +3454,9 @@ session_credential_env() {
 
 # Append the NON-secret per-session env for the same `exec` to the caller's `local _env` array (bash
 # dynamic scoping), as plain `-e`:
-#   • TZ — Container mode shares the host kernel's clock but defaults to UTC like any bare Linux
-#     image. Per session, so a host that changed zone is picked up by the next session.
+#   • TZ — Apple Container keeps the container's clock right (each container is its own Linux VM and
+#     gets the host's time pushed into it), but the zone defaults to UTC like any bare Linux image.
+#     Per session, so a host that changed zone is picked up by the next session.
 #   • git's credential helper for github.com (git_credential_env): the GIT_CONFIG_* set, which
 #     holds no secret and is empty when the caller's `_creds` holds no gh token.
 # Deliberately NEVER at `run`, for these and for the credentials alike: Apple Container appends
@@ -5198,9 +5222,12 @@ _macos_guest_epoch() {
 }
 
 # Set the guest's wall clock from the host's, over SSH, on every path that hands a guest to the
-# agent. A cloned macOS guest boots a fixed ~95 min behind the host (the offset is inherited from
-# the base VM), so a freshly issued token looks not-yet-valid and git/TLS timestamps are skewed.
-# - Not NTP: UDP has no path out of the egress datapath, by design.
+# agent. On a clone's first boot the guest's time service, timed, starts from the last time recorded
+# in the base VM's filesystem, which can be days behind the host, until it gets an answer over NTP.
+# Without one it keeps that offset and re-applies it at later boots and after a host sleep. A guest
+# that far behind sees a freshly issued token as not-yet-valid and skews git/TLS timestamps.
+# - Not left to the guest's own time service, although gvproxy answers its NTP (--local-ntp): the
+#   steps after this one need the clock right now, not whenever that service next asks.
 # - The host's clock, not the guest's own kern.monotonicclock: nothing guarantees the latter
 #   tracks real time on another host or Virtualization.framework version.
 # - Written with `sudo -S` fed the admin password, as for every privileged command in a project
@@ -5241,10 +5268,9 @@ sync_macos_guest_clock() {
     # VERIFY, do not trust the exit status. It only covers the two failures `sudo`/`date` report —
     # a rejected password and a malformed stamp. It cannot see the third: /usr/libexec/timed is
     # running in the guest, and `systemsetup -getusingnetworktime` needs root even to READ, so augur
-    # cannot cheaply know whether network time is on. In augur's own datapath timed has no reference
-    # to step back to (UDP/123 is dropped, see above — measured: this offset held byte-identical for
-    # 7h36m with timed live), and under --no-egress NAT it would correct the clock to the same answer
-    # anyway. But "the command exited 0 and the clock is still wrong" is precisely the silent case a
+    # cannot cheaply know whether network time is on. The time timed can fetch agrees with the host's
+    # (from gvproxy, or over --no-egress NAT), but it can also re-apply a wrong offset it saved
+    # earlier. And "the command exited 0 and the clock is still wrong" is precisely the silent case a
     # read-back turns into a named warning, for one extra round-trip on a path that already makes a
     # dozen.
     host_epoch="$(date +%s)"
@@ -5446,12 +5472,9 @@ cmd_up_macos() {
         fi
         # …and the half a live VM genuinely cannot pick up. Warn; do not pretend to have applied it.
         warn_if_macos_egress_pinned "$project_vm"
-        # The guest clock, corrected here too. The measured offset is a
-        # boot-invariant constant, so a single correction per boot is enough for the defect as
-        # observed — but a VM this branch exists to serve is by definition long-lived (`down --macos`
-        # keeps the clone), and a guest paused while the host sleeps has its
-        # CLOCK_REALTIME frozen while the host's advances, which would reintroduce drift no boot-time
-        # correction can reach. Idempotent: it re-reads first and only writes when it must.
+        # The guest clock, corrected here too: a host sleep since the boot can have put it wrong
+        # again (see sync_macos_guest_clock), which no boot-time correction can reach. Idempotent:
+        # it re-reads first and only writes when it must.
         sync_macos_guest_clock "$project_vm"
         sync_macos_guest_timezone "$project_vm"
         # The boot self-test on THIS path too, mirroring container mode: finish_up (and therefore
@@ -5598,9 +5621,9 @@ cmd_up_macos() {
     #      handshakes evaluate certificate validity windows, a session hands the agent a JWT whose
     #      `nbf`/`exp` it will check against this clock, and the git credential helper's token is
     #      the same object. Going after the self-test instead would leave its positive half judging
-    #      a certificate window 95 minutes early, i.e. able to tear down a healthy VM over a
-    #      certificate rotated minutes ago. The host's wall-clock time is no secret: the guest can
-    #      already read it off the mtimes of the virtiofs share it is mounting.
+    #      certificate windows by a clock that can be days behind, i.e. able to tear down a healthy
+    #      VM over a recently rotated certificate. The host's wall-clock time is no secret:
+    #      the guest can already read it off the mtimes of the virtiofs share it is mounting.
     #   3. The screen-lock settings (configure_macos_guest_session), which touch no credential and
     #      no network.
     require_macos_session_env_accepted "$project_vm"
@@ -5695,7 +5718,7 @@ prepare_macos_session() {
     # (see resolve_running_macos_vm_credentials).
     resolve_running_macos_vm_credentials "$vm"
     # The interactive launch hands a JWT to the agent, and a token minted on the host seconds ago
-    # looks NOT-YET-VALID to a guest sitting 95 minutes in the past; a shell is where the operator
+    # looks NOT-YET-VALID to a guest whose clock is behind; a shell is where the operator
     # runs `git`, `gh` and `curl` by hand, all of which sign, stamp or validate against this clock.
     # Cheap and idempotent (a read, then a write only if needed).
     sync_macos_guest_clock "$vm"
@@ -7241,7 +7264,7 @@ start_provision_gvproxy() {
     disown
     local tries=30
     while ((tries-- > 0)); do [[ -S "$sock" ]] && return 0; sleep 0.1; done
-    error "Build-provisioning gvproxy did not create its socket in time."
+    gvproxy_start_failed "Build-provisioning gvproxy" "$gvp" "$(provision_gvproxy_log)"
     exit 1
 }
 

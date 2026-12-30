@@ -3,8 +3,8 @@
 # cloned, booted or SSH'd, and NO REAL CLOCK IS EVER SET — the "guest" is a scriptable stand-in for
 # ssh_macos, and the only `date` calls that actually execute are host-side READS).
 #
-# The hazard. A macOS guest cloned from augur's base VM boots with a CLOCK_REALTIME a fixed offset
-# BEHIND the host's, and nothing inside the guest corrects it. Measured from inside a live guest:
+# The hazard. A macOS guest cloned from augur's base VM can boot with a CLOCK_REALTIME well BEHIND the
+# host's. Measured from inside a live guest whose time service had no time server to ask:
 #
 #   host clock (a file mtime stamped through the virtiofs share) : 1785039613
 #   kern.monotonicclock                                          : 1785039613   delta =     0 s
@@ -13,16 +13,18 @@
 #                                                    and unchanged across 7h36m of uptime)
 #   kern.sleeptime = kern.waketime = 0              (the guest itself never slept)
 #
-# So the offset is a CONSTANT baked into the base VM's persisted state and inherited by every clone —
-# not accumulated suspend time. The guest's monotonic clock tracks the host exactly, which is why the
+# The offset is constant for one clone and different for each: at the clone's first boot the guest's
+# time service (timed) starts from the last time recorded in the base VM, and without an NTP answer it
+# keeps re-applying that offset. The guest's monotonic clock tracks the host exactly, which is why the
 # skew is invisible to anything measuring a DURATION and lethal to anything comparing an ABSOLUTE
-# instant: a JWT minted on the host seconds ago is `nbf`-in-the-future to a guest 95 minutes in the
-# past, git commits are stamped 95 minutes early, and TLS validity windows are judged 95 minutes
-# early (harmless for a week-old certificate, a false "egress is DOWN" verdict for one rotated in the
-# last 95 minutes — which tears the VM down inside verify_macos_egress_locked).
+# instant: a JWT minted on the host seconds ago is `nbf`-in-the-future to a guest in the past, git
+# commits are stamped early, and TLS validity windows are judged early (harmless for an old
+# certificate, a false "egress is DOWN" verdict for one newer than the guest's clock — which tears the
+# VM down inside verify_macos_egress_locked). gvproxy answers the guest's NTP itself (--local-ntp), so
+# timed repairs its clock, but only once it asks; this correction does not wait for that.
 #
-# Why NTP is not the fix: NTP is UDP/123, `augur.conf` is a SOCKS5/TCP NAME allowlist, and
-# `gvproxy/augur-egress.patch` does not register the UDP or ICMP forwarders at all under
+# Why NTP to a real time server is not the fix: NTP is UDP/123, `augur.conf` is a SOCKS5/TCP NAME
+# allowlist, and `gvproxy/augur-egress.patch` does not register the UDP or ICMP forwarders at all under
 # `--deny-direct` — so UDP has no path out regardless of the allowlist, and opening one would
 # break guest network isolation, which tests/36 self-tests. The last section pins both of those so
 # "just allowlist a time server" cannot be quietly attempted later.
@@ -495,7 +497,7 @@ if grep -qF 'if !configuration.DenyDirectEgress {' "$REPO/gvproxy/augur-egress.p
   ok "the gvproxy patch still registers the UDP forwarder ONLY without --deny-direct (I9 intact)"
 else
   fail "the gvproxy patch's UDP-forwarder guard changed" \
-       "I9's 'drops UDP/ICMP' clause is what makes NTP-in-the-guest impossible; a clock fix must not touch it"
+       "the guest's UDP must have no way out; a clock fix (gvproxy's own --local-ntp included) must not open one"
 fi
 
 finish

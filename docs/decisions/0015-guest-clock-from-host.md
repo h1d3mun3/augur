@@ -1,9 +1,16 @@
 # ADR-0015 — the macOS guest's clock is set from the host, not by opening NTP
 
-- **Status:** Accepted.
+- **Status:** Accepted. Amended by [ADR-0024](./0024-gvproxy-local-ntp.md) (2026-12-30): gvproxy now
+  answers the guest's NTP itself, so `timed` repairs its own clock, and the ssh correction below
+  stays as the one that does not wait for it. The decision not to open a UDP path out of the guest
+  stands. Statements about the cause that turned out to be false are marked *Corrected* below.
 - **Date:** 2026-07-26.
-- **Applies to:** macOS VM mode only (`--macos`). Container mode's guest shares the host kernel's
-  clock and has never had this problem.
+- **Applies to:** macOS VM mode only (`--macos`). Container mode has never had this problem.
+  - *Corrected (2026-12-30):* this used to say that a Container-mode guest shares the host kernel's
+    clock. It does not: each container is its own Linux VM, and Apple's containerization pushes the
+    host's time into it every 30 s (`TimeSyncer`, read in the source of containerization 0.33.3 /
+    container 1.0.0 and 0.60.1 / 1.8.0). Measured 0 s off after the host sleeps that broke the macOS
+    guest's clock.
 - **Builds on:** [`0001`](./0001-sudo-free.md) (whose sudo-free rule is about the **host**, and is
   untouched here), [`0007`](./0007-macos-build-fixed-credential.md) (the fixed guest credential this
   uses to reach `sudo`), [`0006`](./0006-macos-vm-clone-persistence.md)/[`0010`](./0010-container-persistence.md)
@@ -21,6 +28,13 @@ reads it back to confirm, and **warns rather than fails** at every step.
 this record exists to close.
 
 ## Context — the measurement
+
+> *Corrected (2026-12-30):* the numbers below stand, but readings 1 and 2 drew the wrong cause from
+> them. The offset is not baked into the base VM and inherited by every clone. The guest's `timed`
+> derives it at a clone's first boot, from the last time recorded in the base VM's filesystem, and
+> then keeps re-applying it. It is constant for one clone and different for each: the time from the
+> base VM's last update to that clone's first `up`. See
+> [ADR-0024](./0024-gvproxy-local-ntp.md#root-cause).
 
 The guest's `CLOCK_REALTIME` runs behind the host's. Measured from inside a live project VM (the host
 clock obtained by stamping a file through the virtiofs share, which the host's filesystem timestamps):
@@ -43,7 +57,8 @@ Three readings follow from this and settle a question two earlier investigations
    `kern.sleeptime`/`waketime` being zero.
 2. **It is inherited, not per-boot chance.** A value that is byte-identical across boots is baked
    into the VM's persisted state — i.e. into the base VM image, and therefore into every thin clone
-   `up --macos` makes of it.
+   `up --macos` makes of it. *(Corrected 2026-12-30: false. Each clone gets its own offset at its
+   first boot, and `timed` re-applies it.)*
 3. **The guest's monotonic clock is right; only its realtime is wrong.** That is exactly why nobody
    noticed: anything measuring a *duration* (build times, timeouts, `ServerAliveInterval`) is
    correct. Only comparisons against an *absolute* instant are wrong.
@@ -66,7 +81,9 @@ Three readings follow from this and settle a question two earlier investigations
 ## Why not NTP
 
 The instinctive fix — let the guest keep its own time — cannot work in augur's datapath, and making
-it work would be a security regression.
+it work would be a security regression. *(Corrected 2026-12-30: this holds for a time server outside
+the guest's virtual network, which is what the points below are about. gvproxy answering NTP itself
+needs no path out; see ADR-0024.)*
 
 - **The allowlist is the wrong shape.** NTP is **UDP/123**. `augur.conf` is a list of **names** for a
   **SOCKS5/TCP** proxy. Adding `time.apple.com` to it forwards nothing; it is not a firewall rule.
@@ -96,7 +113,8 @@ it work would be a security regression.
   was removed), and it would make augur's own boot self-test fail. **I9's rule text is not changed by
   this ADR** — nothing here weakens it; the point is that a clock fix must not.
 
-So the fix has to use time augur **already has**, which means the host's clock.
+So the fix has to use time augur **already has**, which means the host's clock. (ADR-0024's NTP
+answers come from the same clock.)
 
 ## Why the host's clock and not the guest's own `kern.monotonicclock`
 
@@ -141,7 +159,9 @@ helper (the same token), and the agent itself.
 ## Why four call sites, not one
 
 The measurement says the offset is boot-invariant, so **one correction per boot would fix the defect
-as observed**. Three sites are for the shape of the failure, not the instance of it:
+as observed**. *(Corrected 2026-12-30: false. `timed` re-applies the offset when the host wakes from
+sleep, so one correction per boot does not hold.)* Three sites are for the shape of the failure, not
+the instance of it:
 
 - **`cmd_claude_macos` / `cmd_shell_macos`** attach to a running VM *without going through*
   `cmd_up_macos` — the same reason `warn_if_macos_profile_stale` and `warn_if_macos_egress_pinned`
@@ -152,7 +172,9 @@ as observed**. Three sites are for the shape of the failure, not the instance of
   assumption, stated as one:** it was not reproduced (the measured guest's realtime and monotonic
   clock advanced at the same rate throughout its uptime, and `kern.sleeptime`/`waketime` show the
   guest observed no sleep of its own). A re-correction on a path that already exists is cheap
-  insurance against a mechanism that cannot be ruled out.
+  insurance against a mechanism that cannot be ruled out. *(Corrected 2026-12-30: a host sleep does
+  break the clock, now measured. With automatic time on, the clock jumps back by the whole offset;
+  with it off, it loses the length of the sleep.)*
 
 The call is **idempotent** — it reads first and writes only when it must — so the extra sites cost one
 SSH round-trip each on a guest that is already right, and no `sudo` at all.
@@ -198,7 +220,9 @@ rejected password and a malformed stamp. It cannot cover the third case: `/usr/l
 running in the guest, and `systemsetup -getusingnetworktime` needs root even to *read*, so augur
 cannot cheaply know whether network time is enabled. In augur's own datapath `timed` has no reference
 to step back to (UDP/123 is dropped — measured: the offset held byte-identical for 7h36m with `timed`
-live), and under `--no-egress` NAT it would converge on the same answer anyway. But "the command
+live), and under `--no-egress` NAT it would converge on the same answer anyway. *(Corrected
+2026-12-30: the offset held because `timed` was applying it, and `timed` can undo augur's correction.
+It now has a reference, gvproxy's own answer.)* But "the command
 exited 0 and the clock is still wrong" is exactly the silent case a read-back converts into a named
 warning, for one extra round-trip on a path that already makes a dozen.
 
@@ -214,8 +238,10 @@ server (`--no-egress`) its correction is the one wanted.
   drift and a confirmation; an in-tolerance guest prints nothing.
 - Guests are corrected in place, so the **base VM keeps its bad offset**. That is intentional: the
   offset lives in saved VM state, fixing it there would mean re-saving the base image, and every
-  clone is corrected on the way up anyway. `augur build`/`update --macos` are unchanged.
-- Timestamps in the guest change by ~95 minutes the first time an operator upgrades. Anything in a
+  clone is corrected on the way up anyway. *(Corrected 2026-12-30: the base VM has no such offset to
+  fix; see the note under Context.)* `augur build`/`update --macos` are unchanged.
+- Timestamps in the guest change by ~95 minutes (in the clone measured here) the first time an
+  operator upgrades. Anything in a
   guest that compared its own past timestamps against `now` sees one discontinuity.
 - The guest gains no capability. It could already read the host's wall clock off the share.
 - Not proven live in this change: the correction is exercised only through stubs
@@ -240,18 +266,22 @@ server (`--no-egress`) its correction is the one wanted.
 - **Fix the base VM at build time.** Rejected as insufficient rather than wrong: the offset is in
   saved VM state and would have to be re-corrected before every save, it does nothing for base images
   already built, and it cannot address post-boot drift on a long-lived clone. The per-`up` correction
-  subsumes it.
+  subsumes it. *(Corrected 2026-12-30: it would not work at all. The offset arises at each clone's
+  first boot, not in the base VM.)*
 - **Fail `up --macos` when the clock cannot be set.** Rejected: it converts a degraded-but-working
   guest into an unusable one, and it aborts after the boot (see *Failure handling*).
 - **Disable the guest's network time (`systemsetup -setusingnetworktime off`).** Rejected: an extra
   privileged, persistent mutation for a daemon that is provably inert in augur's datapath, and
-  actively useful in the one mode where it is not.
+  actively useful in the one mode where it is not. *(Corrected 2026-12-30: `timed` is not inert; it is
+  what re-applies the offset. Still rejected: with it off, the clock loses the length of every host
+  sleep, as measured.)*
 
 ## Related
 
 - [`../security-reviews/INVARIANTS.md`](../security-reviews/INVARIANTS.md) — **I9** (UDP/ICMP dropped)
-  is what makes in-guest NTP impossible; **I1** is the tripwire this correction is ordered against.
+  is what makes NTP to an outside server impossible; **I1** is the tripwire this correction is ordered against.
 - [`0001`](./0001-sudo-free.md) — the sudo-free rule, and why it is about the host.
 - [`0007`](./0007-macos-build-fixed-credential.md) — the fixed guest credential `sudo -S` uses.
+- [`0024`](./0024-gvproxy-local-ntp.md) — the root cause, and gvproxy's own NTP answer.
 - `tests/38_macos_guest_clock.sh` — the wiring, the ordering, the idempotence and every best-effort
   branch, all through stubs.

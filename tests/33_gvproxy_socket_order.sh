@@ -18,6 +18,10 @@
 # a stale socket file left by a crashed gvproxy satisfies instantly. It just has to run only on
 # the path that actually starts a new gvproxy. Both directions are asserted for both functions
 # below, so neither moving an unlink above the check nor deleting one outright can pass.
+#
+# The recorded argv also pins the flags that keep guest UDP inside gvproxy.
+# A gvproxy that never creates its socket is covered too: the error shows its cause, and `up`
+# leaves nothing running.
 HERE="$(cd "$(dirname "$0")" && pwd)"; REPO="$(cd "$HERE/.." && pwd)"
 source "$HERE/lib.sh"
 AUGUR="$REPO/augur"
@@ -29,6 +33,60 @@ set +e                                    # augur enables `set -e`; restore lib.
 TMPD="$(mktemp -d)"
 trap 'rm -rf "$TMPD"' EXIT
 AUGUR_PROXY_DIR="$TMPD"                    # keep the test off the real ~/.augur/proxy
+
+# ── gvproxy that never creates its socket ─────────────────────────────────────────────────────────
+# An augur-gvproxy older than this augur stays installed when the new one could not be built. It
+# rejects a flag it does not know: one line naming it, a long usage text, exit 2. The operator must
+# see that line and the remedy, and nothing that `up` started may stay behind.
+cat > "$TMPD/old-gvproxy" <<'SHIM'
+#!/usr/bin/env bash
+{
+  echo "flag provided but not defined: -local-ntp"
+  printf 'Usage of \033[2Jaugur-gvproxy:\n'
+  printf 'x%.0s' {1..2000}; echo
+  for i in {1..60}; do echo "  -flag$i string"; done
+} >&2
+exit 2
+SHIM
+chmod +x "$TMPD/old-gvproxy"
+
+# check_start_failure LABEL START_FN LOG — sets $out.
+check_start_failure() {
+  local label="$1" start_fn="$2" log="$3" rc
+  section "Tier 1 — ${label}: a gvproxy that rejects a flag is reported with its cause"
+  out="$(set -e; AUGUR_GVPROXY_BIN="$TMPD/old-gvproxy"; "$start_fn" 2>&1)"; rc=$?
+  eq 1 "$rc" "${label}: exits 1"
+  has "$out" "did not create its socket in time" "${label}: says what went wrong"
+  has "$out" "$log" "${label}: names the log"
+  has "$out" "| flag provided but not defined: -local-ntp" "${label}: shows gvproxy's own error"
+  has "$out" "bash install" "${label}: says to re-run the install"
+  has "$out" "with Go installed" "${label}: …with Go installed"
+  hasnt "$out" "-flag10 " "${label}: the usage text is cut after a few lines"
+  hasnt "$out" "$(printf 'x%.0s' {1..400})" "${label}: a long line is cut"
+  hasnt "$out" $'\e[2J' "${label}: no raw control sequence from the log reaches the terminal"
+  has "$(cat "$log" 2>/dev/null)" "flag provided but not defined" "${label}: the log it names is still there"
+}
+
+sleep 300 & proxy_pid=$!; disown            # stand-in for the proxy `up` started just before
+echo "$proxy_pid" > "$(proxy_pidfile)"; : > "$(binsha_file "$(proxy_pidfile)")"
+check_start_failure "start_gvproxy" start_gvproxy "$(gvproxy_log)"
+left=""
+for f in "$(gvproxy_pidfile)" "$(proxy_pidfile)"; do
+  for g in "$f" "$(binsha_file "$f")"; do [[ -e "$g" ]] && left+="$g "; done
+done
+eq "" "$left" "start_gvproxy: no pidfile or launch record of gvproxy or the proxy stays behind"
+tries=20; while ((tries-- > 0)) && kill -0 "$proxy_pid" 2>/dev/null; do sleep 0.1; done
+if kill -0 "$proxy_pid" 2>/dev/null; then
+  fail "start_gvproxy: the proxy is left running"; kill "$proxy_pid" 2>/dev/null
+else
+  ok "start_gvproxy: the proxy is stopped"
+fi
+# setup-token's EXIT trap stops both once more.
+again="$(set -e; stop_gvproxy 2>&1; stop_proxy 2>&1)"; rc=$?
+eq "0:" "$rc:$again" "start_gvproxy: stopping both a second time is silent and succeeds"
+
+check_start_failure "start_provision_gvproxy" start_provision_gvproxy "$(provision_gvproxy_log)"
+rm -f "$(provision_gvproxy_pidfile)" "$(binsha_file "$(provision_gvproxy_pidfile)")"
 
 # Fake gvproxy: records the argv it was launched with. It never binds a real unixgram socket.
 LAUNCHED="$TMPD/launched"
@@ -93,8 +151,11 @@ check_unlink_order() {
 # `up --macos` datapath.
 check_unlink_order "start_gvproxy" start_gvproxy \
   "$(gvproxy_socket)" "$(gvproxy_pidfile)"
+has " $(cat "$LAUNCHED") " " --deny-direct " "start_gvproxy: guest UDP and ICMP have no way out (--deny-direct)"
+has " $(cat "$LAUNCHED") " " --local-ntp " "start_gvproxy: gvproxy answers the guest's NTP itself (--local-ntp), alongside --deny-direct"
 # `build --macos` / `update --macos` provisioning datapath.
 check_unlink_order "start_provision_gvproxy" start_provision_gvproxy \
   "$(provision_gvproxy_socket)" "$(provision_gvproxy_pidfile)"
+has " $(cat "$LAUNCHED") " " --deny-direct " "start_provision_gvproxy: guest UDP and ICMP have no way out (--deny-direct)"
 
 finish

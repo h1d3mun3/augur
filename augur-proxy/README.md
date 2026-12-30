@@ -89,7 +89,7 @@ name. `augur` starts it as:
 ```
 augur-gvproxy --listen-vfkit unixgram://<sock> \
               --socks-upstream 127.0.0.1:<socks-port> \
-              --ssh-port <fwd-port> --deny-direct
+              --ssh-port <fwd-port> --local-ntp --deny-direct
 ```
 
 The Docker datapath and this proxy core are verified on Linux; the macOS datapath

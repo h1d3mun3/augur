@@ -1,5 +1,5 @@
 diff --git a/cmd/gvproxy/config.go b/cmd/gvproxy/config.go
-index 190c2b4a..c4d63693 100644
+index 190c2b4a..e62e2401 100644
 --- a/cmd/gvproxy/config.go
 +++ b/cmd/gvproxy/config.go
 @@ -12,6 +12,7 @@ import (
@@ -10,27 +10,29 @@ index 190c2b4a..c4d63693 100644
  	"github.com/containers/gvisor-tap-vsock/pkg/transport"
  	"github.com/containers/gvisor-tap-vsock/pkg/types"
  	log "github.com/sirupsen/logrus"
-@@ -50,6 +51,9 @@ type GvproxyArgs struct {
+@@ -50,6 +51,10 @@ type GvproxyArgs struct {
  	servicesEndpoint   string
  	ec2MetadataAccess  bool
  	apiTokenFile       string
 +	socksUpstream      string
 +	denyDirect         bool
 +	dnsAllowlistFile   string
++	localNTP           bool
  }
  
  type GvproxyConfig struct {
-@@ -143,6 +147,9 @@ func GvproxyArgParse(flagSet *flag.FlagSet, args *GvproxyArgs, argv []string) (*
+@@ -143,6 +148,10 @@ func GvproxyArgParse(flagSet *flag.FlagSet, args *GvproxyArgs, argv []string) (*
  	flagSet.BoolVar(&args.ec2MetadataAccess, "ec2-metadata-access", false, "Permits access to EC2 Metadata Service and Amazon Time Sync Service")
  	flagSet.StringVar(&args.notificationSocket, "notification", "", "Socket to be used to send network-ready notifications")
  	flagSet.StringVar(&args.apiTokenFile, "api-token-file", "", "Path to file where API token will be read from (needs 0600 permissions on macOS and Linux)")
 +	flagSet.StringVar(&args.socksUpstream, "socks-upstream", "", "augur: dial all guest TCP through this SOCKS5 proxy (host:port) for allowlist enforcement")
 +	flagSet.BoolVar(&args.denyDirect, "deny-direct", false, "augur: disable UDP/ICMP forwarders so SOCKS-filtered TCP is the only egress")
 +	flagSet.StringVar(&args.dnsAllowlistFile, "dns-allowlist", "", "augur: only resolve names matching this allowlist file (same grammar as .augur/allowlist.conf); refuse the rest (closes DNS-exfil)")
++	flagSet.BoolVar(&args.localNTP, "local-ntp", false, "augur: answer NTP on the gateway from the host clock, and resolve Apple's time server names to the gateway; nothing is forwarded")
  	if err := flagSet.Parse(argv); err != nil {
  		return nil, err
  	}
-@@ -279,6 +286,25 @@ func GvproxyConfigure(config *GvproxyConfig, args *GvproxyArgs, version string)
+@@ -279,6 +288,28 @@ func GvproxyConfigure(config *GvproxyConfig, args *GvproxyArgs, version string)
  	if args.vfkitSocket != "" {
  		config.Interfaces.Vfkit = args.vfkitSocket
  	}
@@ -39,6 +41,9 @@ index 190c2b4a..c4d63693 100644
 +	}
 +	if args.denyDirect {
 +		config.Stack.DenyDirectEgress = true
++	}
++	if args.localNTP {
++		config.Stack.LocalNTP = true
 +	}
 +	if args.dnsAllowlistFile != "" {
 +		data, err := os.ReadFile(args.dnsAllowlistFile)
@@ -56,6 +61,46 @@ index 190c2b4a..c4d63693 100644
  	if args.vpnkitSocket != "" {
  		config.Interfaces.VPNKit = args.vpnkitSocket
  	}
+diff --git a/cmd/gvproxy/local_ntp_test.go b/cmd/gvproxy/local_ntp_test.go
+new file mode 100644
+index 00000000..40517c09
+--- /dev/null
++++ b/cmd/gvproxy/local_ntp_test.go
+@@ -0,0 +1,34 @@
++package main
++
++import (
++	"flag"
++	"os"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	yaml "gopkg.in/yaml.v3"
++)
++
++func TestLocalNTPReachesTheStack(t *testing.T) {
++	t.Parallel()
++	for _, v := range []struct {
++		name   string
++		argv   []string
++		config string
++		want   bool
++	}{
++		{"default", nil, "", false},
++		{"flag", []string{"--local-ntp"}, "", true},
++		{"config file", nil, "stack:\n  localNTP: true\n", true},
++	} {
++		var cnf GvproxyConfig
++		var args GvproxyArgs
++		_, err := GvproxyArgParse(flag.NewFlagSet(os.Args[0], flag.ContinueOnError), &args, v.argv)
++		require.NoError(t, err, v.name)
++		require.NoError(t, yaml.Unmarshal([]byte(v.config), &cnf), v.name)
++		_, err = GvproxyConfigure(&cnf, &args, "testing")
++		require.NoError(t, err, v.name)
++		assert.Equal(t, v.want, cnf.Stack.LocalNTP, v.name)
++	}
++}
 diff --git a/cmd/gvproxy/main.go b/cmd/gvproxy/main.go
 index c9041a82..886c4d4e 100644
 --- a/cmd/gvproxy/main.go
@@ -82,21 +127,27 @@ index c9041a82..886c4d4e 100644
  	if InDebugMode() {
  		g.Go(func() error {
 diff --git a/pkg/services/dns/dns.go b/pkg/services/dns/dns.go
-index 3b003eb6..1b5be493 100644
+index 3b003eb6..35b4d422 100644
 --- a/pkg/services/dns/dns.go
 +++ b/pkg/services/dns/dns.go
-@@ -35,6 +35,7 @@ type dnsHandler struct {
+@@ -35,6 +35,9 @@ type dnsHandler struct {
  	// forwarded query so that changes to the host's DNS servers are followed.
  	nameservers func() []string
  	client      *dns.Client
 +	allowlist   *dnsAllowlist // augur: nil => gate disabled (upstream behavior)
++
++	timeServerIP net.IP // augur: see AnswerTimeServers; nil => names treated like any other
  }
  
  func (h *dnsHandler) handle(w dns.ResponseWriter, r *dns.Msg, responseMessageSize int) {
-@@ -166,6 +167,24 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
+@@ -165,6 +168,27 @@ func (h *dnsHandler) addAnswers(m *dns.Msg) {
+ 		if done := h.addLocalAnswers(m, q); done {
  			return
  		}
- 
++		if done := h.addTimeServerAnswer(m, q); done {
++			return
++		}
++
 +		// augur: gate external resolution on the allowlist so DNS-resolvable ==
 +		// connection-allowed. Allow only name->address types; refuse the rest
 +		// (TXT/MX/NS/SRV are high-bandwidth covert channels not needed to connect).
@@ -114,11 +165,10 @@ index 3b003eb6..1b5be493 100644
 +				return
 +			}
 +		}
-+
+ 
  		resolver := h.upstream
  		switch q.Qtype {
- 		case dns.TypeA, dns.TypeAAAA:
-@@ -342,20 +361,26 @@ type Server struct {
+@@ -342,20 +366,26 @@ type Server struct {
  	handler *dnsHandler
  }
  
@@ -490,6 +540,159 @@ index 703ecfd1..355ce449 100644
  	if err != nil {
  		return "", nil, err
  	}
+diff --git a/pkg/services/dns/time_servers.go b/pkg/services/dns/time_servers.go
+new file mode 100644
+index 00000000..7133fbda
+--- /dev/null
++++ b/pkg/services/dns/time_servers.go
+@@ -0,0 +1,45 @@
++package dns
++
++import (
++	"net"
++
++	"github.com/miekg/dns"
++)
++
++// augur: the time servers macOS is configured with by default, by region. Exact
++// names only: any other name takes the normal path through the allowlist.
++var appleTimeServers = map[string]struct{}{
++	"time.apple.com.":      {},
++	"time.asia.apple.com.": {},
++	"time.euro.apple.com.": {},
++}
++
++// AnswerTimeServers makes the server answer Apple's time server names with ip,
++// where a local NTP server listens, without asking upstream and whatever the
++// allowlist says. Call it before Serve and ServeTCP.
++func (s *Server) AnswerTimeServers(ip net.IP) {
++	s.handler.timeServerIP = ip
++}
++
++// addTimeServerAnswer answers q if it asks for one of Apple's time servers and
++// AnswerTimeServers was called. Such a name has an A record and nothing else.
++func (h *dnsHandler) addTimeServerAnswer(m *dns.Msg, q dns.Question) bool {
++	if h.timeServerIP == nil {
++		return false
++	}
++	if _, ok := appleTimeServers[dns.CanonicalName(q.Name)]; !ok {
++		return false
++	}
++	if q.Qtype == dns.TypeA {
++		m.Answer = append(m.Answer, &dns.A{
++			Hdr: dns.RR_Header{
++				Name:   q.Name,
++				Rrtype: dns.TypeA,
++				Class:  dns.ClassINET,
++				Ttl:    0,
++			},
++			A: h.timeServerIP,
++		})
++	}
++	return true
++}
+diff --git a/pkg/services/dns/time_servers_test.go b/pkg/services/dns/time_servers_test.go
+new file mode 100644
+index 00000000..c8b9525f
+--- /dev/null
++++ b/pkg/services/dns/time_servers_test.go
+@@ -0,0 +1,96 @@
++package dns
++
++import (
++	"context"
++	"net"
++	"testing"
++
++	"github.com/miekg/dns"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// countingResolver answers every address lookup with ip and records the names.
++type countingResolver struct {
++	upstreamResolver
++	ip    net.IP
++	asked []string
++}
++
++func (r *countingResolver) LookupIPAddr(_ context.Context, host string) ([]net.IPAddr, error) {
++	r.asked = append(r.asked, host)
++	return []net.IPAddr{{IP: r.ip}}, nil
++}
++
++var (
++	timeServerIP = net.IPv4(10, 1, 2, 1).To4()
++	upstreamIP   = net.IPv4(203, 0, 113, 7).To4()
++)
++
++func askTimeServer(t *testing.T, override bool, allowlist []string, name string, qtype uint16) (*dns.Msg, []string) {
++	upstream := &countingResolver{ip: upstreamIP}
++	server, err := NewWithUpstreamResolver(nil, nil, nil, upstream, allowlist)
++	require.NoError(t, err)
++	server.handler.nameservers = func() []string {
++		upstream.asked = append(upstream.asked, "nameservers")
++		return nil
++	}
++	if override {
++		server.AnswerTimeServers(timeServerIP)
++	}
++	m := new(dns.Msg)
++	m.SetQuestion(name, qtype)
++	server.handler.addAnswers(m)
++	return m, upstream.asked
++}
++
++func TestTimeServersAnsweredLocally(t *testing.T) {
++	for _, allowlist := range [][]string{nil, {}, {"*.apple.com"}} {
++		for _, name := range []string{"time.apple.com.", "time.asia.apple.com.", "time.euro.apple.com.", "TIME.Apple.COM."} {
++			m, asked := askTimeServer(t, true, allowlist, name, dns.TypeA)
++			assert.Equal(t, dns.RcodeSuccess, m.Rcode, name)
++			require.Len(t, m.Answer, 1, name)
++			assert.Equal(t, timeServerIP, m.Answer[0].(*dns.A).A, name)
++			assert.Equal(t, name, m.Answer[0].Header().Name)
++			assert.Empty(t, asked, name)
++
++			for _, qtype := range []uint16{dns.TypeAAAA, dns.TypeHTTPS, dns.TypeTXT, dns.TypeCNAME, dns.TypeANY} {
++				m, asked := askTimeServer(t, true, allowlist, name, qtype)
++				assert.Equal(t, dns.RcodeSuccess, m.Rcode, "%s %s", name, dns.TypeToString[qtype])
++				assert.Empty(t, m.Answer, "%s %s", name, dns.TypeToString[qtype])
++				assert.Empty(t, asked, "%s %s", name, dns.TypeToString[qtype])
++			}
++		}
++	}
++}
++
++func TestOtherNamesStillGoToTheAllowlist(t *testing.T) {
++	for _, name := range []string{
++		"xtime.apple.com.", "time.apple.com.evil.com.", "a.time.apple.com.", "apple.com.", "www.apple.com.",
++		"time.apple.com\\..", "time.google.com.", ".",
++	} {
++		m, asked := askTimeServer(t, true, []string{"github.com"}, name, dns.TypeA)
++		assert.Equal(t, dns.RcodeNameError, m.Rcode, name)
++		assert.Empty(t, m.Answer, name)
++		assert.Empty(t, asked, name)
++
++		m, _ = askTimeServer(t, true, []string{"github.com"}, name, dns.TypeTXT)
++		assert.Equal(t, dns.RcodeRefused, m.Rcode, name)
++	}
++	m, asked := askTimeServer(t, true, []string{"github.com"}, "github.com.", dns.TypeA)
++	require.Len(t, m.Answer, 1)
++	assert.Equal(t, upstreamIP, m.Answer[0].(*dns.A).A)
++	assert.Equal(t, []string{"github.com."}, asked)
++}
++
++func TestTimeServersNotAnsweredWithoutTheOverride(t *testing.T) {
++	m, asked := askTimeServer(t, false, []string{"github.com"}, "time.apple.com.", dns.TypeA)
++	assert.Equal(t, dns.RcodeNameError, m.Rcode)
++	assert.Empty(t, m.Answer)
++	assert.Empty(t, asked)
++
++	m, asked = askTimeServer(t, false, nil, "time.apple.com.", dns.TypeA)
++	require.Len(t, m.Answer, 1)
++	assert.Equal(t, upstreamIP, m.Answer[0].(*dns.A).A)
++	assert.Equal(t, []string{"time.apple.com."}, asked)
++}
 diff --git a/pkg/services/forwarder/socks_client.go b/pkg/services/forwarder/socks_client.go
 new file mode 100644
 index 00000000..83d1f169
@@ -647,11 +850,366 @@ index 6a1f548a..6333f53d 100644
  			return
  		}
  
+diff --git a/pkg/services/ntp/ntp.go b/pkg/services/ntp/ntp.go
+new file mode 100644
+index 00000000..6883dfb8
+--- /dev/null
++++ b/pkg/services/ntp/ntp.go
+@@ -0,0 +1,111 @@
++// Package ntp is augur's NTP responder for the guest. It tells the time from the
++// host's clock and nothing else: it holds no upstream server and opens no socket
++// of its own, so it gives the guest a time reference without a way out.
++package ntp
++
++import (
++	"encoding/binary"
++	"errors"
++	"io"
++	"net"
++	"time"
++
++	log "github.com/sirupsen/logrus"
++)
++
++const (
++	// Port is the UDP port NTP clients query.
++	Port = 123
++
++	packetSize = 48
++
++	modeClient = 3
++	modeServer = 4
++
++	// Seconds from the NTP epoch (1900) to the Unix epoch (1970).
++	unixToNTPSeconds = 2208988800
++
++	// The host is itself set from a stratum 1 server at best.
++	stratum = 2
++	// log2 of the clock's precision in seconds: about a microsecond.
++	precision = -20
++	// Root delay and dispersion are 16.16 fixed-point seconds: about 1 ms and 10 ms.
++	rootDelay      = 1 << 16 / 1000
++	rootDispersion = 1 << 16 / 100
++	// How long before a request the host's clock claims to have been set.
++	referenceAge = 16 * time.Second
++
++	writeTimeout = time.Second
++	errorBackoff = 100 * time.Millisecond
++)
++
++// The conventional reference id of a server that hands out its own clock.
++var referenceID = [4]byte{127, 127, 1, 0}
++
++// Serve answers the client requests arriving on conn, one at a time, and returns
++// once conn is closed. The clients are untrusted: anything that is not a client
++// request is dropped without a reply, and nothing a client sends is logged.
++func Serve(conn net.PacketConn) {
++	// A longer datagram is cut to this size, so extension fields are never read.
++	var buf [packetSize]byte
++	for {
++		n, addr, err := conn.ReadFrom(buf[:])
++		received := time.Now()
++		if err != nil {
++			// The virtual network's connections report a close as io.EOF.
++			if errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
++				return
++			}
++			log.Debugf("ntp: read failed: %v", err)
++			time.Sleep(errorBackoff)
++			continue
++		}
++		response, ok := reply(buf[:n], received, time.Now())
++		if !ok {
++			continue
++		}
++		// Bounded, so that a client whose replies cannot be delivered does not
++		// stop the server for the others.
++		if err := conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
++			log.Debugf("ntp: setting the write deadline failed: %v", err)
++		}
++		if _, err := conn.WriteTo(response[:], addr); err != nil {
++			log.Debug("ntp: write failed") // the error would name an address the client chose
++		}
++	}
++}
++
++// reply builds the server packet for request, or reports false if request is not
++// a version 3 or 4 client request. received and transmitted are the host's time
++// when the request came in and when the reply goes out.
++func reply(request []byte, received, transmitted time.Time) (response [packetSize]byte, ok bool) {
++	if len(request) < packetSize {
++		return response, false
++	}
++	version, mode := request[0]>>3&7, request[0]&7
++	if mode != modeClient || (version != 3 && version != 4) {
++		return response, false
++	}
++
++	p := precision
++	response[0] = version<<3 | modeServer // the leap indicator bits stay 0: no warning
++	response[1] = stratum
++	response[2] = request[2] // poll interval, echoed as servers do
++	response[3] = byte(p)
++	binary.BigEndian.PutUint32(response[4:], rootDelay)
++	binary.BigEndian.PutUint32(response[8:], rootDispersion)
++	copy(response[12:16], referenceID[:])
++	binary.BigEndian.PutUint64(response[16:], timestamp(received.Add(-referenceAge)))
++	copy(response[24:32], request[40:48]) // origin: the client's transmit timestamp
++	binary.BigEndian.PutUint64(response[32:], timestamp(received))
++	binary.BigEndian.PutUint64(response[40:], timestamp(transmitted))
++	return response, true
++}
++
++// timestamp converts t to NTP's 32.32 fixed-point seconds. The seconds wrap in
++// 2036; clients work out the era themselves.
++func timestamp(t time.Time) uint64 {
++	seconds := uint64(t.Unix() + unixToNTPSeconds)
++	fraction := uint64(t.Nanosecond()) << 32 / uint64(time.Second)
++	return seconds<<32 | fraction
++}
+diff --git a/pkg/services/ntp/ntp_test.go b/pkg/services/ntp/ntp_test.go
+new file mode 100644
+index 00000000..8e7317a8
+--- /dev/null
++++ b/pkg/services/ntp/ntp_test.go
+@@ -0,0 +1,232 @@
++package ntp
++
++import (
++	"encoding/binary"
++	"errors"
++	"net"
++	"os"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func clientRequest(version, mode byte) []byte {
++	request := make([]byte, packetSize)
++	request[0] = 3<<6 | version<<3 | mode // leap indicator 3: the client's clock is not set
++	request[2] = 6
++	copy(request[40:], []byte{1, 2, 3, 4, 5, 6, 7, 8})
++	return request
++}
++
++func timeOf(field []byte) time.Time {
++	seconds := int64(binary.BigEndian.Uint32(field)) - unixToNTPSeconds
++	fraction := int64(binary.BigEndian.Uint32(field[4:]))
++	return time.Unix(seconds, fraction*int64(time.Second)>>32)
++}
++
++func TestReply(t *testing.T) {
++	received := time.Unix(1785039613, 250000000)
++	transmitted := received.Add(500 * time.Microsecond)
++	for _, version := range []byte{3, 4} {
++		response, ok := reply(clientRequest(version, modeClient), received, transmitted)
++		require.True(t, ok)
++		assert.Equal(t, version<<3|modeServer, response[0], "leap indicator 0, the client's version, server mode")
++		assert.Equal(t, byte(2), response[1], "stratum")
++		assert.Equal(t, byte(6), response[2], "poll")
++		assert.Equal(t, int8(-20), int8(response[3]), "precision")
++		assert.Less(t, binary.BigEndian.Uint32(response[4:]), uint32(1<<16/10), "root delay under 100 ms")
++		assert.Less(t, binary.BigEndian.Uint32(response[8:]), uint32(1<<16/10), "root dispersion under 100 ms")
++		assert.NotZero(t, binary.BigEndian.Uint32(response[12:]), "reference id")
++		assert.True(t, timeOf(response[16:]).Before(received), "reference timestamp")
++		assert.Equal(t, []byte{1, 2, 3, 4, 5, 6, 7, 8}, response[24:32], "origin is the client's transmit timestamp")
++		assert.WithinDuration(t, received, timeOf(response[32:]), time.Microsecond, "receive timestamp")
++		assert.WithinDuration(t, transmitted, timeOf(response[40:]), time.Microsecond, "transmit timestamp")
++	}
++}
++
++func TestReplyIgnoresBytesPastTheHeader(t *testing.T) {
++	now := time.Now()
++	request := clientRequest(4, modeClient)
++	want, _ := reply(request, now, now)
++	got, ok := reply(append(request, make([]byte, 1000)...), now, now)
++	require.True(t, ok)
++	assert.Equal(t, want, got)
++}
++
++func TestReplyDropsEverythingElse(t *testing.T) {
++	now := time.Now()
++	for first := 0; first < 256; first++ {
++		request := clientRequest(0, 0)
++		request[0] = byte(first)
++		version, mode := first>>3&7, first&7
++		_, ok := reply(request, now, now)
++		assert.Equal(t, mode == modeClient && (version == 3 || version == 4), ok, "first byte %#x", first)
++	}
++	for size := 0; size < packetSize; size++ {
++		_, ok := reply(clientRequest(4, modeClient)[:size], now, now)
++		assert.False(t, ok, "%d bytes", size)
++	}
++}
++
++func TestTimestampWrapsIn2036(t *testing.T) {
++	assert.Equal(t, uint64(0), timestamp(time.Date(2036, time.February, 7, 6, 28, 16, 0, time.UTC)))
++	assert.Equal(t, uint64(1<<63), timestamp(time.Date(1968, time.January, 20, 3, 14, 8, 0, time.UTC)))
++}
++
++// flakyConn fails its first reads and its first writes.
++type flakyConn struct {
++	net.PacketConn
++	mu                        sync.Mutex
++	readFailures, reads       int
++	writeFailures, writeCalls int
++}
++
++func (c *flakyConn) ReadFrom(b []byte) (int, net.Addr, error) {
++	c.mu.Lock()
++	c.reads++
++	fail := c.readFailures > 0
++	if fail {
++		c.readFailures--
++	}
++	c.mu.Unlock()
++	if fail {
++		return 0, nil, errors.New("read failed")
++	}
++	return c.PacketConn.ReadFrom(b)
++}
++
++func (c *flakyConn) WriteTo(b []byte, addr net.Addr) (int, error) {
++	c.mu.Lock()
++	c.writeCalls++
++	fail := c.writeFailures > 0
++	if fail {
++		c.writeFailures--
++	}
++	c.mu.Unlock()
++	if fail {
++		return 0, errors.New("write failed")
++	}
++	return c.PacketConn.WriteTo(b, addr)
++}
++
++func serve(t *testing.T, conn net.PacketConn) (client net.Conn, done chan struct{}) {
++	done = make(chan struct{})
++	go func() {
++		defer close(done)
++		Serve(conn)
++	}()
++	client, err := net.Dial("udp", conn.LocalAddr().String())
++	require.NoError(t, err)
++	t.Cleanup(func() {
++		client.Close()
++		conn.Close()
++	})
++	return client, done
++}
++
++func listen(t *testing.T) net.PacketConn {
++	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
++	require.NoError(t, err)
++	return conn
++}
++
++func requireReply(t *testing.T, client net.Conn) {
++	t.Helper()
++	response := make([]byte, 100)
++	require.NoError(t, client.SetReadDeadline(time.Now().Add(5*time.Second)))
++	n, err := client.Read(response)
++	require.NoError(t, err)
++	require.Equal(t, packetSize, n)
++	assert.WithinDuration(t, time.Now(), timeOf(response[40:]), 5*time.Second)
++}
++
++func TestServeAnswersOnceAndEndsOnClose(t *testing.T) {
++	conn := listen(t)
++	client, done := serve(t, conn)
++	for _, dropped := range [][]byte{{}, {0x23}, clientRequest(4, modeServer), clientRequest(2, modeClient)} {
++		_, err := client.Write(dropped)
++		require.NoError(t, err)
++	}
++	_, err := client.Write(clientRequest(4, modeClient))
++	require.NoError(t, err)
++	requireReply(t, client)
++
++	require.NoError(t, client.SetReadDeadline(time.Now().Add(200*time.Millisecond)))
++	_, err = client.Read(make([]byte, 100))
++	require.Error(t, err, "a second reply")
++
++	conn.Close()
++	select {
++	case <-done:
++	case <-time.After(5 * time.Second):
++		t.Fatal("still serving after the connection was closed")
++	}
++}
++
++func TestServeSurvivesErrors(t *testing.T) {
++	conn := &flakyConn{PacketConn: listen(t), readFailures: 2, writeFailures: 1}
++	client, _ := serve(t, conn)
++	for range 2 { // the reply to the first request is lost to the write error
++		_, err := client.Write(clientRequest(4, modeClient))
++		require.NoError(t, err)
++	}
++	requireReply(t, client)
++	conn.mu.Lock()
++	defer conn.mu.Unlock()
++	assert.Equal(t, 2, conn.writeCalls)
++}
++
++func TestServeDoesNotSpinOnReadErrors(t *testing.T) {
++	conn := &flakyConn{PacketConn: listen(t), readFailures: 1 << 30}
++	serve(t, conn)
++	time.Sleep(3 * errorBackoff)
++	conn.mu.Lock()
++	defer conn.mu.Unlock()
++	conn.readFailures = 0 // let the server reach the closed connection and end
++	assert.LessOrEqual(t, conn.reads, 5)
++}
++
++// stuckConn never delivers its first write: like a connection whose peer cannot be
++// reached, it blocks until the write deadline, or until the test ends if there is none.
++type stuckConn struct {
++	net.PacketConn
++	ended    chan struct{}
++	deadline time.Time
++	writes   int
++}
++
++func (c *stuckConn) SetWriteDeadline(deadline time.Time) error {
++	c.deadline = deadline
++	return nil
++}
++
++func (c *stuckConn) WriteTo(b []byte, addr net.Addr) (int, error) {
++	c.writes++
++	if c.writes > 1 {
++		return c.PacketConn.WriteTo(b, addr)
++	}
++	var expired <-chan time.Time
++	if !c.deadline.IsZero() {
++		expired = time.After(time.Until(c.deadline))
++	}
++	select {
++	case <-expired:
++		return 0, os.ErrDeadlineExceeded
++	case <-c.ended:
++		return 0, net.ErrClosed
++	}
++}
++
++func TestServeSurvivesAStuckWrite(t *testing.T) {
++	conn := &stuckConn{PacketConn: listen(t), ended: make(chan struct{})}
++	client, _ := serve(t, conn)
++	t.Cleanup(func() { close(conn.ended) })
++	for range 2 { // the reply to the first request is never delivered
++		_, err := client.Write(clientRequest(4, modeClient))
++		require.NoError(t, err)
++	}
++	requireReply(t, client)
++}
 diff --git a/pkg/types/configuration.go b/pkg/types/configuration.go
-index 4005e32f..4ad79a34 100644
+index 4005e32f..98dcbba7 100644
 --- a/pkg/types/configuration.go
 +++ b/pkg/types/configuration.go
-@@ -68,6 +68,19 @@ type Configuration struct {
+@@ -68,6 +68,24 @@ type Configuration struct {
  
  	// Timeout in seconds for outbound TCP connection attempts (default: 30)
  	TCPConnectTimeout int `yaml:"tcpConnectTimeout,omitempty"`
@@ -668,14 +1226,293 @@ index 4005e32f..4ad79a34 100644
 +	// these allowlist patterns (same grammar as .augur/allowlist.conf) and refuses the rest,
 +	// so DNS-resolvable == connection-allowed (closes DNS-exfil). nil => disabled.
 +	DNSAllowlist []string `yaml:"dnsAllowlist,omitempty"`
++
++	// augur: when set, the gateway answers NTP requests from the host's clock, and its
++	// DNS server answers Apple's time server names with the gateway's own address.
++	// Nothing is forwarded, so the guest gets the time without a UDP path out.
++	LocalNTP bool `yaml:"localNTP,omitempty"`
  }
  
  type Protocol string
+diff --git a/pkg/virtualnetwork/local_ntp_test.go b/pkg/virtualnetwork/local_ntp_test.go
+new file mode 100644
+index 00000000..8c49b029
+--- /dev/null
++++ b/pkg/virtualnetwork/local_ntp_test.go
+@@ -0,0 +1,260 @@
++package virtualnetwork
++
++import (
++	"context"
++	"encoding/binary"
++	"net"
++	"strconv"
++	"testing"
++	"time"
++
++	"github.com/containers/gvisor-tap-vsock/pkg/services/ntp"
++	"github.com/containers/gvisor-tap-vsock/pkg/tap"
++	"github.com/containers/gvisor-tap-vsock/pkg/types"
++	"github.com/google/gopacket"
++	"github.com/google/gopacket/layers"
++	mdns "github.com/miekg/dns"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++	"gvisor.dev/gvisor/pkg/tcpip"
++	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
++	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
++	"gvisor.dev/gvisor/pkg/tcpip/stack"
++	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
++)
++
++const (
++	ntpGatewayIP  = "10.9.8.1"
++	ntpGatewayMAC = "5a:94:ef:e4:0c:dd"
++	ntpGuestIP    = "10.9.8.2"
++	ntpGuestMAC   = "5a:94:ef:e4:0c:ee"
++	guestPort     = 40000
++)
++
++type udpReply struct {
++	src     string
++	payload []byte
++}
++
++// testGuest is a VM attached to a VirtualNetwork, seen as the raw Ethernet frames
++// its network card sends and receives.
++type testGuest struct {
++	t       *testing.T
++	nic     net.Conn
++	replies chan udpReply
++}
++
++func newTestGuest(t *testing.T, configuration types.Configuration) *testGuest {
++	configuration.MTU = 1500
++	configuration.Subnet = "10.9.8.0/24"
++	configuration.GatewayIP = ntpGatewayIP
++	configuration.GatewayMacAddress = ntpGatewayMAC
++	n, err := New(&configuration)
++	require.NoError(t, err)
++	host, nic := net.Pipe() // like a datagram socket here: one write is one frame
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		_ = n.AcceptVfkit(context.Background(), host)
++	}()
++	g := &testGuest{t: t, nic: nic, replies: make(chan udpReply, 16)}
++	go g.receive()
++	t.Cleanup(func() {
++		nic.Close()
++		<-done
++		n.stack.Destroy()
++	})
++	return g
++}
++
++func (g *testGuest) receive() {
++	buf := make([]byte, 65536)
++	for {
++		n, err := g.nic.Read(buf)
++		if err != nil {
++			return
++		}
++		packet := gopacket.NewPacket(buf[:n], layers.LayerTypeEthernet, gopacket.Default)
++		if request, ok := packet.Layer(layers.LayerTypeARP).(*layers.ARP); ok && request.Operation == layers.ARPRequest {
++			go g.sendARPReply(request)
++		}
++		ip, _ := packet.Layer(layers.LayerTypeIPv4).(*layers.IPv4)
++		datagram, _ := packet.Layer(layers.LayerTypeUDP).(*layers.UDP)
++		if ip != nil && datagram != nil && datagram.DstPort == guestPort {
++			src := net.JoinHostPort(ip.SrcIP.String(), strconv.Itoa(int(datagram.SrcPort)))
++			g.replies <- udpReply{src, datagram.Payload}
++		}
++	}
++}
++
++func (g *testGuest) sendFrame(dst net.HardwareAddr, ethType layers.EthernetType, l ...gopacket.SerializableLayer) {
++	mac, _ := net.ParseMAC(ntpGuestMAC)
++	frame := gopacket.NewSerializeBuffer()
++	l = append([]gopacket.SerializableLayer{&layers.Ethernet{SrcMAC: mac, DstMAC: dst, EthernetType: ethType}}, l...)
++	err := gopacket.SerializeLayers(frame, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, l...)
++	if assert.NoError(g.t, err) {
++		_, _ = g.nic.Write(frame.Bytes())
++	}
++}
++
++func (g *testGuest) sendARPReply(request *layers.ARP) {
++	mac, _ := net.ParseMAC(ntpGuestMAC)
++	g.sendFrame(request.SourceHwAddress, layers.EthernetTypeARP, &layers.ARP{
++		AddrType: layers.LinkTypeEthernet, Protocol: layers.EthernetTypeIPv4,
++		HwAddressSize: 6, ProtAddressSize: 4, Operation: layers.ARPReply,
++		SourceHwAddress: mac, SourceProtAddress: request.DstProtAddress,
++		DstHwAddress: request.SourceHwAddress, DstProtAddress: request.SourceProtAddress,
++	})
++}
++
++func (g *testGuest) sendUDP(dst string, port int, payload []byte) {
++	mac, _ := net.ParseMAC(ntpGatewayMAC)
++	ip := &layers.IPv4{
++		Version: 4, TTL: 64, Protocol: layers.IPProtocolUDP,
++		SrcIP: net.ParseIP(ntpGuestIP).To4(), DstIP: net.ParseIP(dst).To4(),
++	}
++	datagram := &layers.UDP{SrcPort: guestPort, DstPort: layers.UDPPort(port)}
++	require.NoError(g.t, datagram.SetNetworkLayerForChecksum(ip))
++	g.sendFrame(mac, layers.EthernetTypeIPv4, ip, datagram, gopacket.Payload(payload))
++}
++
++func (g *testGuest) requireReply(from string) []byte {
++	g.t.Helper()
++	select {
++	case r := <-g.replies:
++		require.Equal(g.t, from, r.src)
++		return r.payload
++	case <-time.After(5 * time.Second):
++		require.Fail(g.t, "no reply from "+from)
++		return nil
++	}
++}
++
++func (g *testGuest) requireSilence() {
++	g.t.Helper()
++	select {
++	case r := <-g.replies:
++		require.Fail(g.t, "unexpected reply from "+r.src)
++	case <-time.After(300 * time.Millisecond):
++	}
++}
++
++func ntpRequest(size int) []byte {
++	request := make([]byte, size)
++	request[0] = 4<<3 | 3
++	copy(request[40:], "transmit")
++	return request
++}
++
++// The gateway tells the guest the time, and with DenyDirectEgress that opens no
++// other UDP path.
++func TestLocalNTPIsTheOnlyUDPTimeSource(t *testing.T) {
++	// Stands in for the internet: the NAT table maps an outside address to this
++	// host socket, which the UDP forwarder would reach if it were registered.
++	outside, err := net.ListenPacket("udp", "127.0.0.1:0")
++	require.NoError(t, err)
++	defer outside.Close()
++	outsidePort := outside.LocalAddr().(*net.UDPAddr).Port
++	nat := map[string]string{"192.0.2.1": "127.0.0.1"}
++
++	g := newTestGuest(t, types.Configuration{DenyDirectEgress: true, LocalNTP: true, DNSAllowlist: []string{}, NAT: nat})
++
++	g.sendUDP(ntpGatewayIP, 123, nil)
++	g.sendUDP(ntpGatewayIP, 123, []byte("not ntp"))
++	for _, size := range []int{48, 1200} {
++		g.sendUDP(ntpGatewayIP, 123, ntpRequest(size))
++		response := g.requireReply(ntpGatewayIP + ":123")
++		require.Len(t, response, 48)
++		assert.Equal(t, byte(4<<3|4), response[0])
++		assert.Equal(t, "transmit", string(response[24:32]))
++		transmitted := time.Unix(int64(binary.BigEndian.Uint32(response[40:]))-2208988800, 0)
++		assert.WithinDuration(t, time.Now(), transmitted, 5*time.Second)
++	}
++
++	for _, dst := range []string{"192.0.2.1", "17.253.114.43", "10.9.8.3", "10.9.8.254", "10.9.8.255", "255.255.255.255"} {
++		g.sendUDP(dst, 123, ntpRequest(48))
++	}
++	g.sendUDP(ntpGatewayIP, 124, ntpRequest(48))
++	g.sendUDP("192.0.2.1", outsidePort, ntpRequest(48))
++	g.requireSilence()
++	require.NoError(t, outside.SetReadDeadline(time.Now().Add(200*time.Millisecond)))
++	_, _, err = outside.ReadFrom(make([]byte, 100))
++	require.Error(t, err, "a guest datagram left the virtual network")
++
++	for name, answer := range map[string]string{"time.apple.com.": ntpGatewayIP, "xtime.apple.com.": ""} {
++		query := new(mdns.Msg)
++		query.SetQuestion(name, mdns.TypeA)
++		packed, err := query.Pack()
++		require.NoError(t, err)
++		g.sendUDP(ntpGatewayIP, 53, packed)
++		response := new(mdns.Msg)
++		require.NoError(t, response.Unpack(g.requireReply(ntpGatewayIP+":53")))
++		if answer == "" {
++			assert.Equal(t, mdns.RcodeNameError, response.Rcode, name)
++			continue
++		}
++		require.Len(t, response.Answer, 1, name)
++		assert.Equal(t, answer, response.Answer[0].(*mdns.A).A.String(), name)
++	}
++}
++
++// Without DenyDirectEgress the datagram that must not leave above does leave, so
++// the test above looks in the right place.
++func TestUDPForwarderReachesTheOutsideSocket(t *testing.T) {
++	outside, err := net.ListenPacket("udp", "127.0.0.1:0")
++	require.NoError(t, err)
++	defer outside.Close()
++	g := newTestGuest(t, types.Configuration{LocalNTP: true, NAT: map[string]string{"192.0.2.1": "127.0.0.1"}})
++	g.sendUDP("192.0.2.1", outside.LocalAddr().(*net.UDPAddr).Port, ntpRequest(48))
++	require.NoError(t, outside.SetReadDeadline(time.Now().Add(5*time.Second)))
++	_, _, err = outside.ReadFrom(make([]byte, 100))
++	require.NoError(t, err)
++}
++
++func TestNoNTPWithoutTheFlag(t *testing.T) {
++	g := newTestGuest(t, types.Configuration{DenyDirectEgress: true})
++	g.sendUDP(ntpGatewayIP, 123, ntpRequest(48))
++	g.requireSilence()
++}
++
++func TestNTPServerEndsWhenItsListenerCloses(t *testing.T) {
++	s := stack.New(stack.Options{
++		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
++		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
++	})
++	t.Cleanup(s.Destroy)
++	conn, err := gonet.DialUDP(s, &tcpip.FullAddress{Port: ntp.Port}, nil, ipv4.ProtocolNumber)
++	require.NoError(t, err)
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		ntp.Serve(conn)
++	}()
++	time.Sleep(50 * time.Millisecond) // let the server block in its read
++	require.NoError(t, conn.Close())
++	select {
++	case <-done:
++	case <-time.After(5 * time.Second):
++		t.Fatal("still serving after the listener was closed")
++	}
++}
++
++// A virtual network that cannot serve NTP must not come up without it.
++func TestNTPPortInUseFailsTheServices(t *testing.T) {
++	configuration := types.Configuration{
++		MTU: 1500, Subnet: "10.9.8.0/24", GatewayIP: ntpGatewayIP, GatewayMacAddress: ntpGatewayMAC,
++		DenyDirectEgress: true, LocalNTP: true,
++	}
++	ipPool, err := tap.NewIPPool(configuration.Subnet)
++	require.NoError(t, err)
++	endpoint, err := tap.NewLinkEndpoint(false, 1500, ntpGatewayMAC, ntpGatewayIP, nil)
++	require.NoError(t, err)
++	s, err := createStack(&configuration, endpoint)
++	require.NoError(t, err)
++	t.Cleanup(s.Destroy)
++
++	require.NoError(t, startNTPServer(&configuration, s))
++	require.ErrorContains(t, startNTPServer(&configuration, s), "port is in use")
++	_, _, _, err = addServices(&configuration, s, ipPool)
++	require.ErrorContains(t, err, "port is in use")
++}
 diff --git a/pkg/virtualnetwork/services.go b/pkg/virtualnetwork/services.go
-index b02c7e47..a0c7cfde 100644
+index b02c7e47..d6c7a7aa 100644
 --- a/pkg/virtualnetwork/services.go
 +++ b/pkg/virtualnetwork/services.go
-@@ -26,12 +26,18 @@ func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap
+@@ -9,6 +9,7 @@ import (
+ 	"github.com/containers/gvisor-tap-vsock/pkg/services/dhcp"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/services/dns"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
++	"github.com/containers/gvisor-tap-vsock/pkg/services/ntp"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/tap"
+ 	"github.com/containers/gvisor-tap-vsock/pkg/types"
+ 	log "github.com/sirupsen/logrus"
+@@ -26,12 +27,18 @@ func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap
  	translation := parseNATTable(configuration)
  
  	tcpForwarder := forwarder.TCP(s, translation, &natLock, configuration.Ec2MetadataAccess,
@@ -699,7 +1536,20 @@ index b02c7e47..a0c7cfde 100644
  
  	portsForwarder, err := createPortsForwarder(configuration, s)
  	if err != nil {
-@@ -78,7 +84,7 @@ func createDNSServer(configuration *types.Configuration, s *stack.Stack) (*dns.S
+@@ -43,6 +50,12 @@ func addServices(configuration *types.Configuration, s *stack.Stack, ipPool *tap
+ 		return nil, nil, nil, err
+ 	}
+ 
++	if configuration.LocalNTP {
++		if err := startNTPServer(configuration, s); err != nil {
++			return nil, nil, nil, err
++		}
++	}
++
+ 	dhcpServer, err := createDHCPServer(configuration, s, ipPool)
+ 	if err != nil {
+ 		return nil, nil, nil, err
+@@ -78,10 +91,13 @@ func createDNSServer(configuration *types.Configuration, s *stack.Stack) (*dns.S
  		return nil, err
  	}
  
@@ -708,3 +1558,31 @@ index b02c7e47..a0c7cfde 100644
  	if err != nil {
  		return nil, err
  	}
++	if configuration.LocalNTP {
++		server.AnswerTimeServers(net.ParseIP(configuration.GatewayIP).To4())
++	}
+ 
+ 	go func() {
+ 		if err := server.Serve(); err != nil {
+@@ -96,6 +112,21 @@ func createDNSServer(configuration *types.Configuration, s *stack.Stack) (*dns.S
+ 	return server, nil
+ }
+ 
++// startNTPServer answers NTP on the gateway address only, inside the virtual network:
++// no host socket is opened.
++func startNTPServer(configuration *types.Configuration, s *stack.Stack) error {
++	conn, err := gonet.DialUDP(s, &tcpip.FullAddress{
++		NIC:  1,
++		Addr: tcpip.AddrFrom4Slice(net.ParseIP(configuration.GatewayIP).To4()),
++		Port: uint16(ntp.Port),
++	}, nil, ipv4.ProtocolNumber)
++	if err != nil {
++		return err
++	}
++	go ntp.Serve(conn)
++	return nil
++}
++
+ func createDHCPServer(configuration *types.Configuration, s *stack.Stack, ipPool *tap.IPPool) (*dhcp.Server, error) {
+ 	server, err := dhcp.New(configuration, s, ipPool)
+ 	if err != nil {
