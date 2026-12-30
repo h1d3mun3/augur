@@ -359,15 +359,19 @@ starts:
 
 ### Guest clock
 
-A cloned macOS guest boots with its wall clock a fixed amount **behind** the host's (measured at ~95
-minutes on one host — a constant inherited from the base VM's saved state, not
-drift), and it cannot fix itself: NTP is UDP/123 and macOS VM egress drops UDP by design. So augur
-**sets the guest's clock from the host's** over SSH — on `up --macos` (both a fresh boot and a
-reconcile of an already-running VM) and on `claude`/`shell --macos`, which attach without going
-through `up`. It runs before the token is injected, because a token minted on the host seconds ago
-looks *not yet valid* to a guest sitting in the past. Best-effort: if it cannot be set you get a
-warning, not a failed `up`. See
-[`docs/decisions/0015-guest-clock-from-host.md`](docs/decisions/0015-guest-clock-from-host.md).
+The macOS guest takes its time from the host's clock, in two ways:
+
+- **The guest's own time service** asks Apple's time servers, and augur's `gvproxy` answers in their
+  place from the host's clock. This keeps the guest right across host sleep, also while a session
+  stays open. Nothing is forwarded, so the guest's UDP still has no way out.
+- **augur checks the clock over SSH** and corrects it if it is off, on `up --macos` (a fresh boot or
+  an already-running VM) and on `claude`/`shell --macos`. A new VM's clock can be days behind for the
+  first few seconds of its first boot, and a token minted on the host would look *not yet valid*
+  there. If the clock cannot be set you get a warning, not a failed `up`.
+
+With `--no-egress` the guest reaches the real time servers instead. A guest you point at another time
+server gets no answer from it while egress filtering is on. See
+[`docs/decisions/0024-gvproxy-local-ntp.md`](docs/decisions/0024-gvproxy-local-ntp.md).
 
 ### File access
 
@@ -626,7 +630,7 @@ In every mode the proxy decides by domain (the CONNECT host, or the TLS SNI / HT
 
 The host ports the proxy uses are derived per-project so two egress-enabled projects can run at once; override with `AUGUR_PROXY_HTTP_PORT` / `AUGUR_PROXY_SOCKS_PORT` / `AUGUR_SSH_FWD_PORT` if needed.
 
-> **Scope.** This guarantees *"the guest can only reach allowlisted domains."* DNS is gated on the same allowlist (a name resolves only if it's connectable), so the guest can't tunnel data out via DNS queries either. It is still **not** exfiltration-proof: an allowlisted, writable host (e.g. `github.com` with your `GH_TOKEN`) and the shared workspace are intentional channels. This is a deliberate, accepted boundary, not a gap augur intends to close — see [`docs/decisions/0008-exfiltration-ceiling-accepted.md`](docs/decisions/0008-exfiltration-ceiling-accepted.md) for why. See also `augur-proxy/README.md` and `gvproxy/README.md`.
+> **Scope.** This guarantees *"the guest can only reach allowlisted domains."* DNS is gated on the same allowlist (a name resolves only if it's connectable; in macOS VM mode Apple's three time server names also resolve, to the VM's own gateway and without asking any DNS server), so the guest can't tunnel data out via DNS queries either. It is still **not** exfiltration-proof: an allowlisted, writable host (e.g. `github.com` with your `GH_TOKEN`) and the shared workspace are intentional channels. This is a deliberate, accepted boundary, not a gap augur intends to close — see [`docs/decisions/0008-exfiltration-ceiling-accepted.md`](docs/decisions/0008-exfiltration-ceiling-accepted.md) for why. See also `augur-proxy/README.md` and `gvproxy/README.md`.
 
 ---
 
