@@ -104,6 +104,8 @@ Inferred, not proven:
   ever sends a reply to the guest that asked.
 - The three names are answered without asking upstream, so a query for them carries nothing out. The
   match is exact: `x.time.apple.com` gets the same refusal as any other name off the allowlist.
+  I5's rule in `INVARIANTS.md` was amended on 2026-12-30 to state this exception; adding a name to it
+  is a contract change.
 - The guest learns only the host's time, which it can already read from the modification times on
   the virtiofs share.
 
@@ -151,5 +153,6 @@ the boot self-test still tears the VM down if a direct UDP or ICMP probe is answ
 - [`0015-guest-clock-from-host.md`](./0015-guest-clock-from-host.md) — the ssh correction this
   complements.
 - [`../security-reviews/INVARIANTS.md`](../security-reviews/INVARIANTS.md) — I5 (DNS) and I9 (guest
-  network isolation).
+  network isolation), reviewed in
+  [`2026-12-30-egress.md`](../security-reviews/2026-12-30-egress.md).
 - [`../../gvproxy/README.md`](../../gvproxy/README.md) — the fork and its flags.

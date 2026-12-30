@@ -93,6 +93,16 @@ in time," this **prescribes** "what must never break." It changes rarely.
 - **Rule:** Keep "resolvable == connectable." Apple Container uses `--no-dns` (no
   resolver in the guest), and the macOS VM uses gvproxy's `--dns-allowlist` (NXDOMAIN
   for non-allowlisted; answers only A/AAAA/CNAME queries for an allowlisted name and refuses every other record type).
+  **One exception, on the macOS VM:** gvproxy (`--local-ntp`) itself answers exactly three names,
+  `time.apple.com`, `time.asia.apple.com` and `time.euro.apple.com` (exact match, whatever the
+  allowlist says): an A query gets only the gateway's own address, every other type an empty answer,
+  and no query for them leaves gvproxy. Every other name still goes through the allowlist, apart from
+  upstream gvproxy's own `containers.internal` / `docker.internal` zones, which it also answers
+  without asking anyone (`gateway.` and `host.` with virtual-network addresses, NXDOMAIN for the
+  rest). Adding any name to either set is a contract change. The exception makes nothing outside
+  reachable: at the gateway address gvproxy itself serves only NTP, DNS and DHCP (and answers ping),
+  and any other TCP connection to it goes to `augur-proxy` like one to any other address, which
+  decides by the name in the stream.
 - **Why:** Prevent exfiltration by smuggling data in DNS queries.
 - **Enforced by:** the DNS probe in shell `verify_egress_locked()` (container, `augur`) **and the two
   DNS probes in `verify_macos_egress_locked()`** (macOS, on both `up --macos` paths): a
@@ -101,7 +111,11 @@ in time," this **prescribes** "what must never break." It changes rarely.
   `--dns-allowlist` is armed **and discriminating**, not merely closed. Both are live (they need a
   booted guest); `tests/36_macos_egress_selftest.sh` pins offline that a resolving non-allowlisted
   name is treated as a leak and tears the VM down. ⚠ Neither engine's `--no-dns` / `--dns-allowlist`
-  argv is asserted by any test (see I8's note).
+  argv is asserted by any test (see I8's note). The exception is pinned by Go tests carried in
+  `gvproxy/augur-egress.patch`: `TestTimeServersAnsweredLocally` (the three names, with any allowlist,
+  and nothing asked upstream), `TestOtherNamesStillGoToTheAllowlist` (near misses such as
+  `a.time.apple.com` are refused) and `TestTimeServersNotAnsweredWithoutTheOverride`. They run in the
+  daily `gvproxy-freshness` workflow, not in `tests/run.sh`.
 
 ### I6. Hot reload never falls open  ✅ test
 - **Rule:** If a reload of the allowlist is readable (even empty/garbage → deny all)
@@ -153,8 +167,8 @@ in time," this **prescribes** "what must never break." It changes rarely.
   each block boundary are classified public). Not passing `--allow-private` in production is a
   structural guarantee (addendum A6) — ⚠ **grep-only**: no test asserts `start_proxy`'s argv, and
   inserting the flag into `start_proxy`'s `augur-proxy` argv leaves the entire offline suite green.
-  The same gap covers `start_gvproxy`'s `--socks-upstream` / `--dns-allowlist` / `--deny-direct` and
-  the containment argv of `container run` (`--network`, `--cap-drop NET_ADMIN`, `--no-dns`, and the
+  The same gap covers `start_gvproxy`'s `--socks-upstream` / `--dns-allowlist` and the
+  containment argv of `container run` (`--network`, `--cap-drop NET_ADMIN`, `--no-dns`, and the
   `--internal` network created by `ensure_egress_network`). A one-line source guard per call site — the `grep -Eq … "$AUGUR"`
   shape `tests/30_macos_vm.sh` already uses for the read-only profile share — would close all of them
   cheaply.
@@ -173,6 +187,12 @@ in time," this **prescribes** "what must never break." It changes rarely.
   `tests/38_macos_guest_clock.sh` pinning that the gvproxy patch still registers the UDP forwarder
   only in the absence of `--deny-direct`. The **live NIC count** still needs a real VM host and
   stays ⚠ review-only; nothing asserts `config.networkDevices = [network]`.
+- **Note:** The gateway itself answers NTP (UDP 123, `--local-ntp`) from the host's clock, inside the
+  virtual network, as it does DHCP and DNS (and ping to its own address). No host socket is opened for
+  it and nothing is forwarded. Go tests in `gvproxy/augur-egress.patch`:
+  `TestLocalNTPIsTheOnlyUDPTimeSource` (a guest datagram to an outside address gets no reply and does
+  not leave the virtual network; `TestUDPForwarderReachesTheOutsideSocket` is its control) and `TestNoNTPWithoutTheFlag`.
+  `tests/33_gvproxy_socket_order.sh` pins `--deny-direct` on the argv of both gvproxy launches.
 
 ### I10. Do not expose credentials on argv  🟡 partial
 - **Rule:** No injected agent or gh credential (`agent_auth_specs` values, `GH_TOKEN`) is ever
