@@ -3454,8 +3454,9 @@ session_credential_env() {
 
 # Append the NON-secret per-session env for the same `exec` to the caller's `local _env` array (bash
 # dynamic scoping), as plain `-e`:
-#   • TZ — Container mode shares the host kernel's clock but defaults to UTC like any bare Linux
-#     image. Per session, so a host that changed zone is picked up by the next session.
+#   • TZ — Apple Container keeps the container's clock right (each container is its own Linux VM and
+#     gets the host's time pushed into it), but the zone defaults to UTC like any bare Linux image.
+#     Per session, so a host that changed zone is picked up by the next session.
 #   • git's credential helper for github.com (git_credential_env): the GIT_CONFIG_* set, which
 #     holds no secret and is empty when the caller's `_creds` holds no gh token.
 # Deliberately NEVER at `run`, for these and for the credentials alike: Apple Container appends
@@ -5221,9 +5222,12 @@ _macos_guest_epoch() {
 }
 
 # Set the guest's wall clock from the host's, over SSH, on every path that hands a guest to the
-# agent. A cloned macOS guest boots a fixed ~95 min behind the host (the offset is inherited from
-# the base VM), so a freshly issued token looks not-yet-valid and git/TLS timestamps are skewed.
-# - Not NTP: UDP has no path out of the egress datapath, by design.
+# agent. On a clone's first boot the guest's time service, timed, starts from the last time recorded
+# in the base VM's filesystem, which can be days behind the host, until it gets an answer over NTP.
+# Without one it keeps that offset and re-applies it at later boots and after a host sleep. A guest
+# that far behind sees a freshly issued token as not-yet-valid and skews git/TLS timestamps.
+# - Not left to the guest's own time service, although gvproxy answers its NTP (--local-ntp): the
+#   steps after this one need the clock right now, not whenever that service next asks.
 # - The host's clock, not the guest's own kern.monotonicclock: nothing guarantees the latter
 #   tracks real time on another host or Virtualization.framework version.
 # - Written with `sudo -S` fed the admin password, as for every privileged command in a project
@@ -5264,10 +5268,9 @@ sync_macos_guest_clock() {
     # VERIFY, do not trust the exit status. It only covers the two failures `sudo`/`date` report —
     # a rejected password and a malformed stamp. It cannot see the third: /usr/libexec/timed is
     # running in the guest, and `systemsetup -getusingnetworktime` needs root even to READ, so augur
-    # cannot cheaply know whether network time is on. In augur's own datapath timed has no reference
-    # to step back to (UDP/123 is dropped, see above — measured: this offset held byte-identical for
-    # 7h36m with timed live), and under --no-egress NAT it would correct the clock to the same answer
-    # anyway. But "the command exited 0 and the clock is still wrong" is precisely the silent case a
+    # cannot cheaply know whether network time is on. The time timed can fetch agrees with the host's
+    # (from gvproxy, or over --no-egress NAT), but it can also re-apply a wrong offset it saved
+    # earlier. And "the command exited 0 and the clock is still wrong" is precisely the silent case a
     # read-back turns into a named warning, for one extra round-trip on a path that already makes a
     # dozen.
     host_epoch="$(date +%s)"
@@ -5469,12 +5472,9 @@ cmd_up_macos() {
         fi
         # …and the half a live VM genuinely cannot pick up. Warn; do not pretend to have applied it.
         warn_if_macos_egress_pinned "$project_vm"
-        # The guest clock, corrected here too. The measured offset is a
-        # boot-invariant constant, so a single correction per boot is enough for the defect as
-        # observed — but a VM this branch exists to serve is by definition long-lived (`down --macos`
-        # keeps the clone), and a guest paused while the host sleeps has its
-        # CLOCK_REALTIME frozen while the host's advances, which would reintroduce drift no boot-time
-        # correction can reach. Idempotent: it re-reads first and only writes when it must.
+        # The guest clock, corrected here too: a host sleep since the boot can have put it wrong
+        # again (see sync_macos_guest_clock), which no boot-time correction can reach. Idempotent:
+        # it re-reads first and only writes when it must.
         sync_macos_guest_clock "$project_vm"
         sync_macos_guest_timezone "$project_vm"
         # The boot self-test on THIS path too, mirroring container mode: finish_up (and therefore
@@ -5621,9 +5621,9 @@ cmd_up_macos() {
     #      handshakes evaluate certificate validity windows, a session hands the agent a JWT whose
     #      `nbf`/`exp` it will check against this clock, and the git credential helper's token is
     #      the same object. Going after the self-test instead would leave its positive half judging
-    #      a certificate window 95 minutes early, i.e. able to tear down a healthy VM over a
-    #      certificate rotated minutes ago. The host's wall-clock time is no secret: the guest can
-    #      already read it off the mtimes of the virtiofs share it is mounting.
+    #      certificate windows by a clock that can be days behind, i.e. able to tear down a healthy
+    #      VM over a recently rotated certificate. The host's wall-clock time is no secret:
+    #      the guest can already read it off the mtimes of the virtiofs share it is mounting.
     #   3. The screen-lock settings (configure_macos_guest_session), which touch no credential and
     #      no network.
     require_macos_session_env_accepted "$project_vm"
@@ -5718,7 +5718,7 @@ prepare_macos_session() {
     # (see resolve_running_macos_vm_credentials).
     resolve_running_macos_vm_credentials "$vm"
     # The interactive launch hands a JWT to the agent, and a token minted on the host seconds ago
-    # looks NOT-YET-VALID to a guest sitting 95 minutes in the past; a shell is where the operator
+    # looks NOT-YET-VALID to a guest whose clock is behind; a shell is where the operator
     # runs `git`, `gh` and `curl` by hand, all of which sign, stamp or validate against this clock.
     # Cheap and idempotent (a read, then a write only if needed).
     sync_macos_guest_clock "$vm"
